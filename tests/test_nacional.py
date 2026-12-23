@@ -20,7 +20,7 @@ def test_cuadrantes_sin_huecos_ni_solapes():
 def _db_con_puntos(tmp_path, puntos):
     db = n.abrir(str(tmp_path / "e.db"))
     pol = {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]}
-    db.execute("INSERT INTO municipio VALUES('A|P','C','A','P',20000,?)", (json.dumps(pol),))
+    db.execute("INSERT INTO municipio VALUES('A|P','Galicia','A','P',20000,?)", (json.dumps(pol),))
 
     async def ids(cat, rect):
         o, s, e, no = rect
@@ -37,13 +37,13 @@ def _puntos(total=300):
 def test_medir_encuentra_todas_y_se_reanuda(tmp_path):
     pts = _puntos()
     db, ids = _db_con_puntos(tmp_path, pts)
-    asyncio.run(n.medir(db, ["C"], ids))
+    asyncio.run(n.medir(db, ["Galicia"], ids))
     vistas = {i for z in n.cargar_zonas(db).values() for p in z for i in p}
     assert vistas == set(pts)
 
     async def no_llamar(*_):
         raise AssertionError("repite una zona ya medida")
-    asyncio.run(n.medir(db, ["C"], no_llamar))
+    asyncio.run(n.medir(db, ["Galicia"], no_llamar))
 
 
 def _pagador(db, zonas, pts):
@@ -68,7 +68,7 @@ def test_pagar_respeta_tope_reanuda_y_coincide_con_presupuesto(tmp_path, monkeyp
     monkeypatch.setattr(n, "GRATIS", 5)
     pts = _puntos()
     db, ids = _db_con_puntos(tmp_path, pts)
-    asyncio.run(n.medir(db, ["C"], ids))
+    asyncio.run(n.medir(db, ["Galicia"], ids))
     zonas = n.cargar_zonas(db)
     previsto = n.simular(zonas)
     pagina, detalle, llamadas = _pagador(db, zonas, pts)

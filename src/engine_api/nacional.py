@@ -420,36 +420,138 @@ def exportar(db, salida: str, comunidades: Optional[Iterable[str]] = None) -> Di
             w = csv.DictWriter(fh, fieldnames=list(todas[0]))
             w.writeheader()
             w.writerows(todas)
-        _excel(base / "todas.xlsx", todas)
+        tengo = {i for (i,) in db.execute("SELECT id FROM tienda")}
+        estimadas, vistas = {}, set()
+        for c in sorted({m[1] for m in munis}, key=lambda c: ORDEN.index(c) if c in ORDEN else 99):
+            ids = {i for z in cargar_zonas(db, [c]).values() for pag in z for i in pag} - vistas
+            vistas |= ids   # las de zonas fronterizas cuentan solo en la primera comunidad
+            estimadas[c] = (len(ids), len(ids - tengo))
+        _excel(base / "todas.xlsx", todas, estimadas, dict(Counter(m[1] for m in munis)), fuera)
     return {"tiendas": len(todas), "fuera_de_ambito": fuera, "de_otras_comunidades": otras,
             "ficheros": len(grupos)}
 
 
-def _excel(path: Path, filas: List[dict]) -> None:
-    from openpyxl import Workbook
-    from openpyxl.cell import WriteOnlyCell
+COLUMNAS = [  # clave, título, ancho, descripción para la pestaña de criterios
+    ("nombre", "Nombre", 34, "Nombre del negocio en Google Maps."),
+    ("categorias_busqueda", "Categorías buscadas", 22, "En cuáles de nuestras búsquedas apareció: ropa, calzado, deporte o infantil. Puede haber varias."),
+    ("categoria", "Categoría de Google", 24, "Categoría principal que Google asigna al negocio."),
+    ("municipio_origen", "Municipio", 24, "Municipio en el que está la tienda, según sus coordenadas."),
+    ("provincia", "Provincia", 16, "Provincia del municipio."),
+    ("direccion", "Dirección", 48, "Dirección completa según Google."),
+    ("telefono", "Teléfono", 15, "Teléfono según Google. Vacío si no lo publica."),
+    ("web", "Web", 36, "Web según Google. Puede ser un perfil de red social."),
+    ("rating", "Valoración", 11, "Nota media de las reseñas, de 1 a 5."),
+    ("maps_url", "Google Maps", 36, "Enlace a la ficha."),
+    ("lat", "Latitud", 12, "Coordenada."),
+    ("lon", "Longitud", 12, "Coordenada."),
+    ("place_id", "ID de Google", 30, "Identificador único de la ficha. Es la clave para evitar duplicados."),
+    ("retrieved_at_utc", "Fecha de descarga (UTC)", 22, "Momento en que se descargó la ficha."),
+]
+ORDEN = ["Galicia", "Principado de Asturias", "Castilla y León", "Castilla-La Mancha", "La Rioja", "Extremadura",
+         "Andalucía", "Aragón", "Cantabria", "Navarra", "Región de Murcia", "Comunidad Valenciana", "País Vasco",
+         "Cataluña", "Comunidad de Madrid"]
 
-    cols = ["nombre", "categorias_busqueda", "categoria", "municipio_origen", "provincia", "comunidad",
-            "direccion", "telefono", "web", "rating", "maps_url", "lat", "lon", "place_id", "retrieved_at_utc"]
-    wb = Workbook(write_only=True)
-    res = wb.create_sheet("Resumen")
-    res.append(["Comunidad", "Tiendas", *CATEGORIAS, "Con teléfono", "Con web"])
-    for com in dict.fromkeys(f["comunidad"] for f in sorted(filas, key=lambda f: f["comunidad"])):
-        g = [f for f in filas if f["comunidad"] == com]
-        res.append([com, len(g), *(sum(c in f["categorias_busqueda"].split(", ") for f in g) for c in CATEGORIAS),
-                    sum(bool(f["telefono"]) for f in g), sum(bool(f["web"]) for f in g)])
-    ws = wb.create_sheet("Tiendas")
-    ws.freeze_panes = "B2"
-    ws.auto_filter.ref = f"A1:{chr(64 + len(cols))}{len(filas) + 1}"
-    ws.append(cols)
-    for f in sorted(filas, key=lambda f: (f["comunidad"], f["provincia"], f["municipio_origen"], f["nombre"])):
-        celdas = []
-        for c in cols:
-            celda = WriteOnlyCell(ws, value=f[c])
-            if isinstance(f[c], str) and f[c].startswith("="):
-                celda.data_type = "s"   # un nombre que empieza por "=" no es una fórmula
-            celdas.append(celda)
-        ws.append(celdas)
+
+def _criterios(municipios: int, fuera: int) -> List[Tuple[str, str]]:
+    return [
+        ("Objetivo", "Obtener el listado de tiendas de ropa, calzado, deporte y moda infantil de España, por comunidades."),
+        ("Fuente", "Google Maps, mediante su API oficial (Places API, búsqueda por texto y detalle de ficha)."),
+        ("Comunidades", "15: todas menos Baleares y Canarias. Ceuta y Melilla tampoco están incluidas."),
+        ("Orden de descarga", ", ".join(ORDEN) + "."),
+        ("Municipios", f"Los de 10.000 habitantes o más: {municipios} en total."),
+        *((f"Búsqueda: {c}", f"Texto «{t}», limitado al tipo de Google «{g}».") for c, (t, g) in CATEGORIAS.items()),
+        ("Sinónimos", "Se hace una sola búsqueda por categoría. No se han buscado sinónimos."),
+        ("División por zonas", f"Google devuelve 60 resultados como máximo por búsqueda. Cuando una zona devuelve {UMBRAL} o más, "
+                               "se divide en cuatro rectángulos iguales, sin huecos ni solapes, y se repite hasta que ninguno llega a esa cifra."),
+        ("Duplicados", "Cada tienda aparece una sola vez, identificada por su ID de Google. Dos locales de una misma cadena son dos tiendas."),
+        ("Asignación de municipio", "Por las coordenadas de la tienda y los límites municipales de OpenStreetMap."),
+        ("Tiendas descartadas", f"Las que caen fuera de los municipios incluidos, por estar en municipios vecinos: {fuera} hasta ahora."),
+        ("Filtros no aplicados", "No se ha hecho ningún análisis ni limpieza. Hay cadenas, franquicias y algún negocio que no es de moda, "
+                                 "como guarderías, joyerías o tiendas de bicicletas."),
+        ("Límites de los datos", "Google puede no mostrar alguna tienda, y hay fichas desactualizadas o sin teléfono ni web."),
+        ("Estimación por comunidad", "La columna «Tiendas estimadas» sale de una medición previa del 23 de diciembre de 2026. Incluye tiendas "
+                                     "de municipios vecinos que después se descartan, por eso suele ser algo mayor que la cifra final."),
+        *((f"Columna: {t}", d) for _, t, _, d in COLUMNAS),
+    ]
+
+
+def _excel(path: Path, filas: List[dict], estimadas: Dict[str, Tuple[int, int]], municipios: Dict[str, int],
+           fuera: int) -> None:
+    """Resumen + criterios + una pestaña por comunidad. `estimadas`: {comunidad: (medidas, pendientes)}."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    fuente, negrita = Font(name="Arial", size=10), Font(name="Arial", size=10, bold=True)
+    relleno = PatternFill("solid", fgColor="FDE9D9")
+
+    def cabecera(ws, fila: int, titulos: List[str], anchos: List[int]) -> None:
+        for n, (t, a) in enumerate(zip(titulos, anchos), 1):
+            c = ws.cell(fila, n, t)
+            c.font, c.fill, c.alignment = negrita, relleno, Alignment(wrap_text=True, vertical="center")
+            ws.column_dimensions[get_column_letter(n)].width = a
+
+    por_com: Dict[str, List[dict]] = {}
+    for f in filas:
+        por_com.setdefault(f["comunidad"], []).append(f)
+    wb = Workbook()
+    res = wb.active
+    res.title = "Resumen"
+    res["A1"] = "Rastreo de tiendas de toda España por comunidades"
+    res["A1"].font = Font(name="Arial", size=14, bold=True)
+    res["A2"] = ("Una tienda puede estar en varias categorías, así que la suma de categorías supera al número de tiendas. "
+                 f"Actualizado el {datetime.now().strftime('%d/%m/%Y')}.")
+    res["A2"].font = fuente
+    cabecera(res, 4, ["Comunidad", "Estado", "Municipios", "Tiendas estimadas", "Tiendas descargadas", "Pendientes",
+                      "Ropa", "Calzado", "Deporte", "Infantil", "Con teléfono", "Con web", "% con teléfono", "% con web"],
+             [26, 14, 12, 12, 13, 12, 10, 10, 10, 10, 12, 10, 12, 10])
+    letra = {k: get_column_letter(n) for n, (k, *_) in enumerate(COLUMNAS, 1)}
+    f0 = 5
+    for n, com in enumerate([c for c in ORDEN if c in estimadas], f0):
+        medidas, pend = estimadas[com]
+        hay = com in por_com
+        # INDIRECT: la fórmula sobrevive cuando se sustituye la pestaña de la comunidad
+        col = lambda k: f"INDIRECT(\"'\"&$A{n}&\"'!{letra[k]}:{letra[k]}\")"  # noqa: E731
+        fila = [com, ("Parcial" if pend else "Completa") if hay else "Pendiente", municipios[com], medidas]
+        if hay:
+            fila += [f"=COUNTA({col('nombre')})-1", pend]
+            fila += [f"=COUNTIF({col('categorias_busqueda')},\"*{c}*\")" for c in CATEGORIAS]
+            fila += [f"=COUNTA({col('telefono')})-1", f"=COUNTA({col('web')})-1", f"=K{n}/E{n}", f"=L{n}/E{n}"]
+        for m, v in enumerate(fila, 1):
+            c = res.cell(n, m, v)
+            c.font = fuente
+            c.number_format = "0%" if m > 12 else "#,##0"
+    ult = res.max_row
+    for m in range(1, 15):
+        L = get_column_letter(m)
+        v = {1: "Total", 2: None, 13: f"=IF(E{ult + 1}=0,0,K{ult + 1}/E{ult + 1})",
+             14: f"=IF(E{ult + 1}=0,0,L{ult + 1}/E{ult + 1})"}.get(m, f"=SUM({L}{f0}:{L}{ult})")
+        c = res.cell(ult + 1, m, v)
+        c.font, c.fill, c.number_format = negrita, relleno, "0%" if m > 12 else "#,##0"
+    res.freeze_panes = "B5"
+
+    cri = wb.create_sheet("Criterios")
+    cabecera(cri, 1, ["Apartado", "Criterio"], [32, 110])
+    for n, (a, b) in enumerate(_criterios(sum(municipios.values()), fuera), 2):
+        cri.cell(n, 1, a).font, cri.cell(n, 2, b).font = negrita, fuente
+        for m in (1, 2):
+            cri.cell(n, m).alignment = Alignment(wrap_text=True, vertical="top")
+    cri.freeze_panes = "A2"
+
+    for com in [c for c in ORDEN if c in por_com]:
+        ws = wb.create_sheet(com)
+        cabecera(ws, 1, [t for _, t, _, _ in COLUMNAS], [a for _, _, a, _ in COLUMNAS])
+        for n, f in enumerate(sorted(por_com[com], key=lambda f: (f["provincia"], f["municipio_origen"], f["nombre"])), 2):
+            for m, (k, *_) in enumerate(COLUMNAS, 1):
+                v = f[k] or None
+                if v and k in ("rating", "lat", "lon"):
+                    v = float(v)
+                c = ws.cell(n, m, v)
+                c.font = fuente
+                if isinstance(v, str) and v.startswith("="):
+                    c.data_type = "s"   # un nombre que empieza por "=" no es una fórmula
+        ws.freeze_panes = "B2"
+        ws.auto_filter.ref = ws.dimensions
     wb.save(path)
 
 
