@@ -372,8 +372,9 @@ async def pagar(db, zonas, pedir_pagina, pedir_detalle, max_usd: float, solo_gra
 
 # ── Exportación ────────────────────────────────────────────────────────────
 
-def exportar(db, salida: str) -> Dict[str, int]:
-    """Un CSV por comunidad y categoría, más uno único sin duplicados y con todas las categorías."""
+def exportar(db, salida: str, comunidades: Optional[Iterable[str]] = None) -> Dict[str, int]:
+    """Un CSV por comunidad y categoría, más un CSV y un Excel únicos sin duplicados.
+    Con `comunidades` se dejan para después las tiendas ya pagadas de otras (zonas fronterizas)."""
     import csv
 
     from shapely.geometry import Point, shape
@@ -388,7 +389,7 @@ def exportar(db, salida: str) -> Dict[str, int]:
             for i in p:
                 cats.setdefault(i, set()).add(cat)
     grupos: Dict[Tuple[str, str], list] = {}
-    todas, fuera = [], 0
+    todas, fuera, otras = [], 0, 0
     for i, datos, consulta, cuando in db.execute("SELECT id, datos, consulta, cuando FROM tienda ORDER BY id"):
         p = json.loads(datos)
         loc = p.get("location") or {}
@@ -398,8 +399,13 @@ def exportar(db, salida: str) -> Dict[str, int]:
             fuera += 1
             continue
         _, com, nombre, prov, _ = munis[k]
+        if comunidades and com not in comunidades:
+            otras += 1
+            continue
         r = map_place(p, source_query=consulta, municipio_origen=nombre, retrieved_at_utc=cuando)
-        orden = [c for c in CATEGORIAS if c in cats.get(i, ())]
+        # Google puede devolver al pagar una tienda que no salió al medir: vale la categoría de esa consulta.
+        suyas = cats.get(i) or set(consulta.split("|")[2:3])
+        orden = [c for c in CATEGORIAS if c in suyas]
         for c in orden:
             grupos.setdefault((com, c), []).append(r)
         todas.append({**r.to_dict(), "place_id": i, "provincia": prov, "comunidad": com,
@@ -414,7 +420,37 @@ def exportar(db, salida: str) -> Dict[str, int]:
             w = csv.DictWriter(fh, fieldnames=list(todas[0]))
             w.writeheader()
             w.writerows(todas)
-    return {"tiendas": len(todas), "fuera_de_ambito": fuera, "ficheros": len(grupos)}
+        _excel(base / "todas.xlsx", todas)
+    return {"tiendas": len(todas), "fuera_de_ambito": fuera, "de_otras_comunidades": otras,
+            "ficheros": len(grupos)}
+
+
+def _excel(path: Path, filas: List[dict]) -> None:
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+
+    cols = ["nombre", "categorias_busqueda", "categoria", "municipio_origen", "provincia", "comunidad",
+            "direccion", "telefono", "web", "rating", "maps_url", "lat", "lon", "place_id", "retrieved_at_utc"]
+    wb = Workbook(write_only=True)
+    res = wb.create_sheet("Resumen")
+    res.append(["Comunidad", "Tiendas", *CATEGORIAS, "Con teléfono", "Con web"])
+    for com in dict.fromkeys(f["comunidad"] for f in sorted(filas, key=lambda f: f["comunidad"])):
+        g = [f for f in filas if f["comunidad"] == com]
+        res.append([com, len(g), *(sum(c in f["categorias_busqueda"].split(", ") for f in g) for c in CATEGORIAS),
+                    sum(bool(f["telefono"]) for f in g), sum(bool(f["web"]) for f in g)])
+    ws = wb.create_sheet("Tiendas")
+    ws.freeze_panes = "B2"
+    ws.auto_filter.ref = f"A1:{chr(64 + len(cols))}{len(filas) + 1}"
+    ws.append(cols)
+    for f in sorted(filas, key=lambda f: (f["comunidad"], f["provincia"], f["municipio_origen"], f["nombre"])):
+        celdas = []
+        for c in cols:
+            celda = WriteOnlyCell(ws, value=f[c])
+            if isinstance(f[c], str) and f[c].startswith("="):
+                celda.data_type = "s"   # un nombre que empieza por "=" no es una fórmula
+            celdas.append(celda)
+        ws.append(celdas)
+    wb.save(path)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────
@@ -478,7 +514,7 @@ async def _main(a: argparse.Namespace) -> None:
             LOGGER.info("Resultado: %s", await pagar(db, cargar_zonas(db, comunidades), pedir_pagina,
                                                     pedir_detalle, a.max_usd, a.solo_gratis))
         else:
-            LOGGER.info("Exportado: %s", exportar(db, a.salida))
+            LOGGER.info("Exportado: %s", exportar(db, a.salida, a.comunidad))
 
 
 def main() -> None:

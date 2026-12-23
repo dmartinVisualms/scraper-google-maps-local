@@ -87,6 +87,15 @@ def test_pagar_respeta_tope_reanuda_y_coincide_con_presupuesto(tmp_path, monkeyp
 
     res = n.exportar(db, str(tmp_path / "sal"))
     assert res["tiendas"] == 300 and res["fuera_de_ambito"] == 0
+    assert (tmp_path / "sal" / "todas.xlsx").exists()
+    db.execute("INSERT INTO tienda VALUES('nueva',?,'A|P|ropa|0','x')",
+               (json.dumps({"id": "nueva", "location": {"longitude": .1, "latitude": .1}}),))
+    n.exportar(db, str(tmp_path / "sal2"))
+    assert any(
+        ln.startswith(",") and "nueva" in ln and ln.rstrip().endswith("ropa")
+        for ln in (tmp_path / "sal2" / "todas.csv").read_text().splitlines())
+    otra = n.exportar(db, str(tmp_path / "sal3"), ["Otra"])
+    assert otra["tiendas"] == 0 and otra["de_otras_comunidades"] == 301
 
 
 def test_mascaras():
