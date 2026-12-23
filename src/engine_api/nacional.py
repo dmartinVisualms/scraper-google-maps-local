@@ -47,6 +47,17 @@ CATEGORIAS = {
     "deporte": ("tiendas de deportes", "sporting_goods_store"),
     "infantil": ("tiendas de moda infantil", "clothing_store"),
 }
+# Municipios que OpenStreetMap solo reconoce por su nombre oficial.
+OFICIALES = {
+    "El Grove": "O Grove", "La Estrada": "A Estrada", "Noya": "Noia", "Rianjo": "Rianxo", "Órdenes": "Ordes",
+    "Villagarcía de Arosa": "Vilagarcía de Arousa", "Villanueva de Arosa": "Vilanova de Arousa",
+    "Zumaya": "Zumaia", "Esparraguera": "Esparreguera", "Las Franquesas del Vallés": "Les Franqueses del Vallès",
+    "Llinás del Vallés": "Llinars del Vallès", "Molins de Rey": "Molins de Rei", "Mollerusa": "Mollerussa",
+    "San Andrés de Llavaneras": "Sant Andreu de Llavaneres", "San Andrés de la Barca": "Sant Andreu de la Barca",
+    "San Juan de Torruella": "Sant Joan de Vilatorrada", "San Vicente de Castellet": "Sant Vicenç de Castellet",
+    "Santa Margarita de Montbuy": "Santa Margarida de Montbui",
+    "Santa Perpetua de Moguda": "Santa Perpètua de Mogoda", "Vilaseca": "Vila-seca",
+}
 UMBRAL = 40          # con 3 páginas (60) está llena; desde 2 se divide por prudencia: medir es gratis
 MAX_NIVEL = 14
 POR_SEGUNDO = 9.0    # la cuota por defecto de Text Search es 600/minuto
@@ -136,7 +147,7 @@ async def cargar_municipios(db, comunidades: Iterable[str], min_pob: int) -> Non
         LOGGER.info("Polígonos: %d por descargar", len(faltan))
     async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT, "Accept-Language": "es"}) as ses:
         for i, (com, m) in enumerate(faltan, 1):
-            q = urllib.parse.urlencode({"q": f"{m['nombre']}, {m['provincia']}, España", "format": "json",
+            q = urllib.parse.urlencode({"q": f"{OFICIALES.get(m['nombre'], m['nombre'])}, {m['provincia']}, España", "format": "json",
                                         "polygon_geojson": 1, "limit": 5, "countrycodes": "es"})
 
             async def pedir():
@@ -417,8 +428,6 @@ async def _main(a: argparse.Namespace) -> None:
         raise SystemExit("Falta GOOGLE_MAPS_API_KEY en .env")
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as ses:
         if a.accion == "medir":
-            await cargar_municipios(db, comunidades, a.min_poblacion)
-
             async def pedir_ids(cat, rect):
                 paginas, token = [], None
                 for _ in range(3):
@@ -431,12 +440,27 @@ async def _main(a: argparse.Namespace) -> None:
                         break
                 return paginas
 
-            await medir(db, comunidades, pedir_ids)
+            # Los límites (1/s) se bajan a la vez que se miden las comunidades que ya los tienen.
+            listas: asyncio.Queue = asyncio.Queue()
+
+            async def limites():
+                for c in comunidades:
+                    await cargar_municipios(db, [c], a.min_poblacion)
+                    listas.put_nowait(c)
+
+            async def mediciones():
+                for _ in comunidades:
+                    c = await listas.get()
+                    LOGGER.info("Midiendo %s", c)
+                    await medir(db, [c], pedir_ids)
+
+            await asyncio.gather(limites(), mediciones())
         elif a.accion == "presupuesto":
-            LOGGER.info("%-24s %8s %8s %8s", "", "tiendas", "páginas", "detalles")
+            LOGGER.info("%-24s %8s %8s %8s %12s", "", "tiendas", "páginas", "detalles", "sin cuota")
             for c in comunidades:
                 s = simular(cargar_zonas(db, [c]))
-                LOGGER.info("%-24s %8d %8d %8d", c, s["tiendas"], s["paginas"], s["detalles"])
+                LOGGER.info("%-24s %8d %8d %8d %10.2f $", c, s["tiendas"], s["paginas"], s["detalles"],
+                            coste(s["paginas"], s["detalles"], 0))
             hechas = [i for (i,) in db.execute("SELECT id FROM tienda")]
             s = simular(cargar_zonas(db, comunidades), hechas, [r for (r,) in db.execute("SELECT ref FROM intento")])
             LOGGER.info("TOTAL %s | en 1 mes: %.2f $ | en 2 meses: %.2f $", s,
