@@ -1,0 +1,475 @@
+"""Rastreo por varias comunidades con Places API: primero mide gratis, después paga lo mínimo.
+
+    python -m src.engine_api.nacional medir        --db out/nacional/estado.db   # 0 $
+    python -m src.engine_api.nacional presupuesto  --db out/nacional/estado.db   # sin red
+    python -m src.engine_api.nacional pagar        --db ... --max-usd 100        # GASTA DINERO
+    python -m src.engine_api.nacional exportar     --db ... --salida out/nacional
+
+- medir: solo pide `places.id` (SKU «Essentials IDs Only», gratis e ilimitado). Cada municipio es su
+  rectángulo; si una zona devuelve >= UMBRAL resultados se parte en 4 cuadrantes exactos (Google
+  devuelve 60 como máximo) y se saltan los que no tocan el polígono municipal.
+- pagar: cubre cada tienda una sola vez, aunque salga en varias zonas o categorías. Cada respuesta se
+  guarda al llegar, así que se puede cortar y reanudar sin volver a pagar.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import heapq
+import json
+import logging
+import sqlite3
+import time
+import urllib.parse
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+
+import aiohttp
+
+from src.comunidad.dataset import list_comunidades, load_municipios
+from src.engine_api.client import ENDPOINT, FIELD_MASK
+from src.engine_api.errors import FatalHTTPError, RetryableHTTPError
+from src.engine_api.mapper import map_place
+from src.engine_api.secrets import resolve_api_key
+from src.geo.nominatim import NOMINATIM_URL, USER_AGENT
+from src.pipeline.export_csv import export_csv
+from src.utils.logging import setup_logging
+from src.utils.retry import retry_async
+
+LOGGER = logging.getLogger("src.engine_api.nacional")
+
+EXCLUIDAS = ("Comunidad de Madrid", "Cataluña", "Canarias", "Islas Baleares")
+CATEGORIAS = {
+    "ropa": ("tiendas de ropa", "clothing_store"),
+    "calzado": ("zapaterías", "shoe_store"),
+    "deporte": ("tiendas de deportes", "sporting_goods_store"),
+    "infantil": ("tiendas de moda infantil", "clothing_store"),
+}
+UMBRAL = 40          # con 3 páginas (60) está llena; desde 2 se divide por prudencia: medir es gratis
+MAX_NIVEL = 14
+POR_SEGUNDO = 9.0    # la cuota por defecto de Text Search es 600/minuto
+USD_PAGINA, USD_DETALLE, GRATIS = 0.035, 0.020, 1000  # Enterprise; 1.000 gratis/mes por cada SKU
+MASK_IDS = "places.id,nextPageToken"
+MASK_PAGO = "places.id," + FIELD_MASK
+MASK_DETALLE = ",".join(c[len("places."):] for c in MASK_PAGO.split(",") if c.startswith("places."))
+
+Rect = Tuple[float, float, float, float]  # oeste, sur, este, norte
+
+
+def cuadrantes(r: Rect) -> List[Rect]:
+    """Parte en 4 sin huecos ni solapes: los cuadrantes comparten exactamente el punto medio."""
+    o, s, e, n = r
+    x, y = (o + e) / 2, (s + n) / 2
+    return [(o, s, x, y), (x, s, e, y), (o, y, x, n), (x, y, e, n)]
+
+
+def abrir(path: str) -> sqlite3.Connection:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS municipio(clave TEXT PRIMARY KEY, comunidad TEXT, nombre TEXT,
+            provincia TEXT, poblacion INT, poligono TEXT);
+        CREATE TABLE IF NOT EXISTS zona(id TEXT PRIMARY KEY, clave TEXT, cat TEXT, nivel INT, rect TEXT,
+            paginas TEXT);
+        CREATE TABLE IF NOT EXISTS tienda(id TEXT PRIMARY KEY, datos TEXT, consulta TEXT, cuando TEXT);
+        CREATE TABLE IF NOT EXISTS pago(cuando TEXT, mes TEXT, sku TEXT, ref TEXT);
+        CREATE TABLE IF NOT EXISTS intento(ref TEXT PRIMARY KEY);
+    """)
+    return db
+
+
+class Ritmo:
+    """Reparte las peticiones para no pasar de la cuota por minuto."""
+
+    def __init__(self, por_segundo: float) -> None:
+        self.paso, self.turno = 1 / por_segundo, 0.0
+
+    async def esperar(self) -> None:
+        ahora = time.monotonic()
+        self.turno = max(self.turno + self.paso, ahora)
+        await asyncio.sleep(self.turno - ahora)
+
+
+async def _json(sesion, metodo: str, url: str, mask: str, key: str, ritmo: Ritmo, body=None) -> dict:
+    async def intento():
+        await ritmo.esperar()
+        async with sesion.request(metodo, url, json=body,
+                                  headers={"X-Goog-Api-Key": key, "X-Goog-FieldMask": mask}) as r:
+            if r.status == 429 or r.status >= 500:
+                raise RetryableHTTPError(r.status)
+            datos = await r.json()
+            if r.status >= 400:
+                raise FatalHTTPError(r.status, datos)
+            return datos
+    try:
+        return await intento()
+    except FatalHTTPError:
+        raise
+    except Exception:  # noqa: BLE001 — red, 429 o 5xx: Google no los cobra
+        return await retry_async(intento, attempts=5, base_delay=2.0)
+
+
+def cuerpo(cat: str, rect: Rect, token: Optional[str]) -> dict:
+    texto, tipo = CATEGORIAS[cat]
+    o, s, e, n = rect
+    b = {"textQuery": texto, "languageCode": "es", "regionCode": "ES", "pageSize": 20,
+         "includedType": tipo, "strictTypeFiltering": True,
+         "locationRestriction": {"rectangle": {"low": {"latitude": s, "longitude": o},
+                                               "high": {"latitude": n, "longitude": e}}}}
+    if token:
+        b["pageToken"] = token
+    return b
+
+
+# ── Medición gratuita ──────────────────────────────────────────────────────
+
+async def cargar_municipios(db, comunidades: Iterable[str], min_pob: int) -> None:
+    """Guarda el polígono municipal de cada municipio (Nominatim, 1 petición por segundo)."""
+    from shapely.geometry import shape
+
+    hechos = {c for (c,) in db.execute("SELECT clave FROM municipio")}
+    faltan = [(com, m) for com in comunidades for m in load_municipios(com, min_pob)
+              if f"{m['nombre']}|{m['provincia']}" not in hechos]
+    if faltan:
+        LOGGER.info("Polígonos: %d por descargar", len(faltan))
+    async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT, "Accept-Language": "es"}) as ses:
+        for i, (com, m) in enumerate(faltan, 1):
+            q = urllib.parse.urlencode({"q": f"{m['nombre']}, {m['provincia']}, España", "format": "json",
+                                        "polygon_geojson": 1, "limit": 5, "countrycodes": "es"})
+
+            async def pedir():
+                async with ses.get(f"{NOMINATIM_URL}?{q}", timeout=aiohttp.ClientTimeout(total=30)) as r:
+                    r.raise_for_status()
+                    return await r.json()
+
+            res = await retry_async(pedir, attempts=4, base_delay=3)
+            pol = next((x["geojson"] for x in res
+                        if x.get("class") == "boundary" and x.get("type") == "administrative"
+                        and x["geojson"]["type"] in ("Polygon", "MultiPolygon")
+                        and x.get("addresstype") not in ("province", "state", "county", "state_district")), None)
+            if pol is None or not shape(pol).is_valid and shape(pol).buffer(0).is_empty:
+                LOGGER.warning("SIN POLÍGONO: %s (%s)", m["nombre"], m["provincia"])
+            else:
+                db.execute("INSERT OR REPLACE INTO municipio VALUES(?,?,?,?,?,?)",
+                           (f"{m['nombre']}|{m['provincia']}", com, m["nombre"], m["provincia"],
+                            int(m["poblacion"]), json.dumps(pol)))
+                db.commit()
+            if i % 50 == 0 or i == len(faltan):
+                LOGGER.info("Polígonos: %d/%d", i, len(faltan))
+            await asyncio.sleep(1.0)
+
+
+async def medir(db, comunidades: Iterable[str], pedir_ids, hilos: int = 40) -> None:
+    """Recorre el árbol de zonas. `pedir_ids(cat, rect)` devuelve una lista de páginas de ids."""
+    from shapely.geometry import box, shape
+    from shapely.prepared import prep
+
+    marcas = ",".join("?" * len(list(comunidades)))
+    munis = db.execute(f"SELECT clave, poligono FROM municipio WHERE comunidad IN ({marcas}) ORDER BY clave",
+                       list(comunidades)).fetchall()
+    ya = {i: json.loads(p) for i, p in db.execute("SELECT id, paginas FROM zona")}
+    cola: asyncio.Queue = asyncio.Queue()
+    formas = {}
+    for clave, pol in munis:
+        forma = shape(json.loads(pol)).buffer(0)
+        formas[clave] = prep(forma)
+        for cat in CATEGORIAS:
+            cola.put_nowait((clave, cat, "0", forma.bounds))
+    hechas = 0
+    errores: List[Exception] = []
+
+    async def obrero() -> None:
+        nonlocal hechas
+        while True:
+            clave, cat, ruta, rect = await cola.get()
+            try:
+                zid = f"{clave}|{cat}|{ruta}"
+                if errores:
+                    continue
+                if zid in ya:
+                    paginas = ya[zid]
+                else:
+                    paginas = await pedir_ids(cat, rect)
+                    db.execute("INSERT OR REPLACE INTO zona VALUES(?,?,?,?,?,?)",
+                               (zid, clave, cat, len(ruta) - 1, json.dumps(rect), json.dumps(paginas)))
+                    hechas += 1
+                    if hechas % 500 == 0:
+                        db.commit()
+                        LOGGER.info("Zonas medidas: %d (en cola: %d)", hechas, cola.qsize())
+                if sum(map(len, paginas)) >= UMBRAL and len(ruta) <= MAX_NIVEL:
+                    for n, hijo in enumerate(cuadrantes(rect)):
+                        if formas[clave].intersects(box(*hijo)):
+                            cola.put_nowait((clave, cat, ruta + str(n), hijo))
+            except Exception as exc:  # noqa: BLE001 — se para todo; lo medido queda guardado
+                errores.append(exc)
+            finally:
+                cola.task_done()
+
+    obreros = [asyncio.create_task(obrero()) for _ in range(hilos)]
+    await cola.join()
+    for o in obreros:
+        o.cancel()
+    db.commit()
+    if errores:
+        raise errores[0]
+    LOGGER.info("Medición terminada: %d zonas nuevas", hechas)
+
+
+# ── Plan de pago: cubrir todas las tiendas con el menor gasto ──────────────
+
+def cargar_zonas(db, comunidades: Optional[Iterable[str]] = None) -> Dict[str, List[List[str]]]:
+    com = set(comunidades or [])
+    return {i: json.loads(p) for i, p, c in db.execute(
+        "SELECT z.id, z.paginas, m.comunidad FROM zona z JOIN municipio m USING(clave)")
+        if p != "[]" and (not com or c in com)}
+
+
+class Plan:
+    """Elige siempre la consulta con más tiendas nuevas por página (voraz, con cola perezosa)."""
+
+    def __init__(self, zonas: Dict[str, List[List[str]]], cubiertas: Iterable[str] = (),
+                 intentadas: Iterable[str] = ()) -> None:
+        self.zonas = zonas
+        usadas = set(intentadas)
+        self.faltan: Set[str] = {i for z in zonas.values() for p in z for i in p} - set(cubiertas)
+        self.cola = [(-self._mejor(z)[0], z) for z in zonas if z not in usadas]
+        heapq.heapify(self.cola)
+
+    def _mejor(self, z: str) -> Tuple[float, int]:
+        mejor, nuevas = (0.0, 0), set()
+        for n, pagina in enumerate(self.zonas[z], 1):
+            nuevas |= self.faltan.intersection(pagina)
+            mejor = max(mejor, (len(nuevas) / n, n))
+        return mejor
+
+    def siguiente(self) -> Optional[Tuple[str, int]]:
+        """(zona, nº de páginas) o None cuando ya sale más barato pedir las tiendas sueltas."""
+        while self.cola:
+            _, z = heapq.heappop(self.cola)
+            ratio, n = self._mejor(z)
+            if ratio * USD_DETALLE <= USD_PAGINA:
+                continue
+            if self.cola and -self.cola[0][0] > ratio:
+                heapq.heappush(self.cola, (-ratio, z))
+                continue
+            return z, n
+        return None
+
+    def cubrir(self, ids: Iterable[str]) -> None:
+        self.faltan.difference_update(ids)
+
+
+def simular(zonas, cubiertas=(), intentadas=()) -> Dict[str, int]:
+    plan = Plan(zonas, cubiertas, intentadas)
+    total, paginas = len(plan.faltan), 0
+    while True:
+        paso = plan.siguiente()
+        if paso is None:
+            return {"tiendas": total, "paginas": paginas, "detalles": len(plan.faltan)}
+        z, n = paso
+        paginas += n
+        plan.cubrir(i for p in zonas[z][:n] for i in p)
+
+
+def coste(paginas: int, detalles: int, meses: int = 1) -> float:
+    libre = GRATIS * meses
+    return round(max(0, paginas - libre) * USD_PAGINA + max(0, detalles - libre) * USD_DETALLE, 2)
+
+
+# ── Pago ───────────────────────────────────────────────────────────────────
+
+def _gastado(db) -> Tuple[float, Counter]:
+    """USD de todos los meses de este rastreo y uso del mes actual por SKU."""
+    usd, mes = 0.0, datetime.now(timezone.utc).strftime("%Y-%m")
+    actual: Counter = Counter()
+    for m, sku, n in db.execute("SELECT mes, sku, COUNT(*) FROM pago GROUP BY mes, sku"):
+        usd += max(0, n - GRATIS) * (USD_PAGINA if sku == "pagina" else USD_DETALLE)
+        if m == mes:
+            actual[sku] = n
+    return usd, actual
+
+
+async def pagar(db, zonas, pedir_pagina, pedir_detalle, max_usd: float, solo_gratis: bool = False) -> dict:
+    """Una petición cada vez: antes de cada una se comprueba el tope y después se guarda."""
+    cubiertas = {i for (i,) in db.execute("SELECT id FROM tienda")}
+    intentadas = {r for (r,) in db.execute("SELECT ref FROM intento")}
+    plan = Plan(zonas, cubiertas, intentadas)
+    usd, uso = _gastado(db)
+    parada = ""
+
+    def permitido(sku: str) -> bool:
+        nonlocal parada
+        precio = 0.0 if uso[sku] < GRATIS else (USD_PAGINA if sku == "pagina" else USD_DETALLE)
+        if solo_gratis and precio:
+            parada = "cuota gratis agotada"
+        elif usd + precio > max_usd + 1e-9:
+            parada = f"tope de {max_usd:.2f} $ alcanzado"
+        return not parada
+
+    def anotar(sku: str, ref: str, lugares: List[dict], consulta: str) -> None:
+        nonlocal usd
+        ahora = datetime.now(timezone.utc)
+        if uso[sku] >= GRATIS:
+            usd += USD_PAGINA if sku == "pagina" else USD_DETALLE
+        uso[sku] += 1
+        db.execute("INSERT INTO pago VALUES(?,?,?,?)", (ahora.isoformat(), ahora.strftime("%Y-%m"), sku, ref))
+        for p in lugares:
+            db.execute("INSERT OR IGNORE INTO tienda VALUES(?,?,?,?)",
+                       (p["id"], json.dumps(p, ensure_ascii=False), consulta, ahora.strftime("%Y-%m-%dT%H:%M:%SZ")))
+        db.commit()
+        plan.cubrir(p["id"] for p in lugares)
+        if sum(uso.values()) % 100 == 0:
+            LOGGER.info("Pagado: %d páginas + %d detalles este mes | %.2f $ | faltan %d tiendas",
+                        uso["pagina"], uso["detalle"], usd, len(plan.faltan))
+
+    while not parada:
+        paso = plan.siguiente()
+        if paso is None:
+            break
+        z, n = paso
+        token = None
+        for num in range(n):
+            if not permitido("pagina"):
+                break
+            datos = await pedir_pagina(z, token)
+            anotar("pagina", f"{z}#{num}", datos.get("places") or [], z)
+            token = datos.get("nextPageToken")
+            if not token:
+                break
+        if not parada:
+            db.execute("INSERT OR IGNORE INTO intento VALUES(?)", (z,))
+            db.commit()
+    pend_paginas = bool(parada)
+    for i in sorted(plan.faltan) if not pend_paginas else []:
+        if f"d:{i}" in intentadas:
+            continue
+        if not permitido("detalle"):
+            break
+        try:
+            datos = await pedir_detalle(i)
+        except FatalHTTPError as exc:
+            if exc.status != 404:   # 404: la ficha ya no existe
+                raise
+            datos = None
+        anotar("detalle", i, [datos] if datos else [], "detalle")
+        db.execute("INSERT OR IGNORE INTO intento VALUES(?)", (f"d:{i}",))
+        db.commit()
+    return {"usd": round(usd, 2), "uso_mes": dict(uso), "faltan": len(plan.faltan), "parada": parada or "completo"}
+
+
+# ── Exportación ────────────────────────────────────────────────────────────
+
+def exportar(db, salida: str) -> Dict[str, int]:
+    """Un CSV por comunidad y categoría, más uno único sin duplicados y con todas las categorías."""
+    import csv
+
+    from shapely.geometry import Point, shape
+    from shapely.strtree import STRtree
+
+    munis = db.execute("SELECT clave, comunidad, nombre, provincia, poligono FROM municipio").fetchall()
+    formas = [shape(json.loads(m[4])).buffer(0) for m in munis]
+    arbol = STRtree(formas)
+    cats: Dict[str, Set[str]] = {}
+    for cat, paginas in db.execute("SELECT cat, paginas FROM zona"):
+        for p in json.loads(paginas):
+            for i in p:
+                cats.setdefault(i, set()).add(cat)
+    grupos: Dict[Tuple[str, str], list] = {}
+    todas, fuera = [], 0
+    for i, datos, consulta, cuando in db.execute("SELECT id, datos, consulta, cuando FROM tienda ORDER BY id"):
+        p = json.loads(datos)
+        loc = p.get("location") or {}
+        punto = Point(loc.get("longitude", 0), loc.get("latitude", 0))
+        k = next((int(j) for j in arbol.query(punto) if formas[int(j)].covers(punto)), None)
+        if k is None:   # el rectángulo sobresale del municipio: cae en uno fuera del ámbito
+            fuera += 1
+            continue
+        _, com, nombre, prov, _ = munis[k]
+        r = map_place(p, source_query=consulta, municipio_origen=nombre, retrieved_at_utc=cuando)
+        orden = [c for c in CATEGORIAS if c in cats.get(i, ())]
+        for c in orden:
+            grupos.setdefault((com, c), []).append(r)
+        todas.append({**r.to_dict(), "place_id": i, "provincia": prov, "comunidad": com,
+                      "categorias_busqueda": ", ".join(orden)})
+    base = Path(salida)
+    for (com, c), rs in grupos.items():
+        carpeta = base / com
+        carpeta.mkdir(parents=True, exist_ok=True)
+        export_csv(str(carpeta / f"{c}.csv"), rs)
+    if todas:
+        with open(base / "todas.csv", "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(todas[0]))
+            w.writeheader()
+            w.writerows(todas)
+    return {"tiendas": len(todas), "fuera_de_ambito": fuera, "ficheros": len(grupos)}
+
+
+# ── CLI ────────────────────────────────────────────────────────────────────
+
+async def _main(a: argparse.Namespace) -> None:
+    comunidades = a.comunidad or [c for c in list_comunidades() if c not in EXCLUIDAS]
+    db = abrir(a.db)
+    key = resolve_api_key()
+    ritmo = Ritmo(POR_SEGUNDO)
+    if a.accion in ("medir", "pagar") and not key:
+        raise SystemExit("Falta GOOGLE_MAPS_API_KEY en .env")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as ses:
+        if a.accion == "medir":
+            await cargar_municipios(db, comunidades, a.min_poblacion)
+
+            async def pedir_ids(cat, rect):
+                paginas, token = [], None
+                for _ in range(3):
+                    d = await _json(ses, "POST", ENDPOINT, MASK_IDS, key, ritmo, cuerpo(cat, rect, token))
+                    ids = [p["id"] for p in d.get("places") or []]
+                    token = d.get("nextPageToken")
+                    if ids:
+                        paginas.append(ids)
+                    if not token or not ids:
+                        break
+                return paginas
+
+            await medir(db, comunidades, pedir_ids)
+        elif a.accion == "presupuesto":
+            LOGGER.info("%-24s %8s %8s %8s", "", "tiendas", "páginas", "detalles")
+            for c in comunidades:
+                s = simular(cargar_zonas(db, [c]))
+                LOGGER.info("%-24s %8d %8d %8d", c, s["tiendas"], s["paginas"], s["detalles"])
+            hechas = [i for (i,) in db.execute("SELECT id FROM tienda")]
+            s = simular(cargar_zonas(db, comunidades), hechas, [r for (r,) in db.execute("SELECT ref FROM intento")])
+            LOGGER.info("TOTAL %s | en 1 mes: %.2f $ | en 2 meses: %.2f $", s,
+                        coste(s["paginas"], s["detalles"]), coste(s["paginas"], s["detalles"], 2))
+        elif a.accion == "pagar":
+            rects = {i: (c, json.loads(r)) for i, c, r in db.execute("SELECT id, cat, rect FROM zona")}
+
+            async def pedir_pagina(z, token):
+                return await _json(ses, "POST", ENDPOINT, MASK_PAGO, key, ritmo, cuerpo(*rects[z], token))
+
+            async def pedir_detalle(i):
+                url = f"https://places.googleapis.com/v1/places/{i}?languageCode=es&regionCode=ES"
+                return await _json(ses, "GET", url, MASK_DETALLE, key, ritmo)
+
+            LOGGER.info("Resultado: %s", await pagar(db, cargar_zonas(db, comunidades), pedir_pagina,
+                                                    pedir_detalle, a.max_usd, a.solo_gratis))
+        else:
+            LOGGER.info("Exportado: %s", exportar(db, a.salida))
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("accion", choices=["medir", "presupuesto", "pagar", "exportar"])
+    p.add_argument("--db", default="out/nacional/estado.db")
+    p.add_argument("--comunidad", action="append", help="Repetible. Por defecto, todas menos las excluidas")
+    p.add_argument("--min-poblacion", type=int, default=10000)
+    p.add_argument("--max-usd", type=float, default=0.0, help="Tope TOTAL del rastreo, sumando todos los meses")
+    p.add_argument("--solo-gratis", action="store_true", help="Parar al agotar la cuota gratis del mes")
+    p.add_argument("--salida", default="out/nacional")
+    a = p.parse_args()
+    setup_logging()
+    asyncio.run(_main(a))
+
+
+if __name__ == "__main__":
+    main()

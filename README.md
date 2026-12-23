@@ -1,4 +1,4 @@
-# Google Maps Scraper `v0.9.11`
+# Google Maps Scraper `v0.9.12`
 
 Scraper de negocios de Google Maps con interfaz web integrada. Extrae nombre, teléfono, dirección, web, valoración y categoría de los resultados de búsqueda y los exporta a CSV.
 
@@ -269,3 +269,19 @@ Cada contexto Playwright carga Google Maps con ~200–300 MB de RAM. Recomendaci
 pip install -r requirements-dev.txt
 pytest -q
 ```
+
+## Rastreo nacional con la API (medir gratis, pagar lo mínimo)
+
+`src/engine_api/nacional.py` recorre varias comunidades y 4 categorías (ropa, calzado, deporte, infantil).
+Por defecto usa municipios de 10.000 habitantes o más y excluye Madrid, Cataluña, Canarias y Baleares.
+
+```bash
+python -m src.engine_api.nacional medir                       # solo ids: SKU gratuito
+python -m src.engine_api.nacional presupuesto                 # tiendas, páginas y coste previsto
+python -m src.engine_api.nacional pagar --max-usd 100         # GASTA DINERO; tope total del rastreo
+python -m src.engine_api.nacional pagar --solo-gratis         # se para al agotar la cuota del mes
+python -m src.engine_api.nacional exportar                    # CSV por comunidad/categoría + todas.csv
+```
+
+Las zonas con muchos resultados se dividen en 4 hasta esquivar el límite de 60 por búsqueda. El estado se
+guarda en `out/nacional/estado.db`, así que cualquier paso se puede cortar y reanudar.
