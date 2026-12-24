@@ -421,6 +421,8 @@ def exportar(db, salida: str, comunidades: Optional[Iterable[str]] = None) -> Di
             w.writeheader()
             w.writerows(todas)
         tengo = {i for (i,) in db.execute("SELECT id FROM tienda")}
+        # Las fichas ya pedidas que Google dio por inexistentes (404) no están pendientes.
+        tengo |= {r[2:] for (r,) in db.execute("SELECT ref FROM intento WHERE ref LIKE 'd:%'")}
         estimadas, vistas = {}, set()
         for c in sorted({m[1] for m in munis}, key=lambda c: ORDEN.index(c) if c in ORDEN else 99):
             ids = {i for z in cargar_zonas(db, [c]).values() for pag in z for i in pag} - vistas
