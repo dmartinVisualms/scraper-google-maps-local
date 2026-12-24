@@ -4,7 +4,8 @@ Scraper de negocios de Google Maps con interfaz web integrada. Extrae nombre, te
 
 ## Características
 
-- **Scraping vía Playwright** — navega Google Maps como un usuario real (sin API key)
+- **Scraping vía Playwright** — navega Google Maps como un usuario real (sin API key); es el motor por defecto
+- **Motor API opcional** — Places API (New) con `--engine api`; necesita `GOOGLE_MAPS_API_KEY` y puede tener coste
 - **Grid geográfico automático** — genera la cuadrícula de sectores vía Nominatim + Shapely; solo hay que indicar `--city`
 - **Subdivisión adaptativa** — los sectores con alta densidad se subdividen recursivamente en 4 sub-sectores hasta cubrir todos los negocios
 - **Concurrencia configurable** — N contextos Playwright simultáneos (`--concurrency`, default 3)
@@ -212,6 +213,9 @@ src/
 ├── browser/
 │   ├── session.py          # Gestión de sesión Playwright (Chromium)
 │   └── pool.py             # ContextPool — N contextos simultáneos con Semaphore
+├── engine_api/             # Motor Places API (New)
+│   ├── engine.py, client.py, mapper.py, cost.py, usage.py
+│   └── nacional.py         # Rastreo nacional: medir, presupuesto, pagar, exportar
 ├── geo/
 │   ├── nominatim.py        # fetch_city_geodata() — bbox + polígono vía Nominatim
 │   └── grid.py             # build_sector_grid() + filter_by_polygon() con Shapely
@@ -273,15 +277,16 @@ pytest -q
 ## Rastreo nacional con la API (medir gratis, pagar lo mínimo)
 
 `src/engine_api/nacional.py` recorre varias comunidades y 4 categorías (ropa, calzado, deporte, infantil).
-Por defecto usa municipios de 10.000 habitantes o más y excluye Madrid, Cataluña, Canarias y Baleares.
+Por defecto usa municipios de 10.000 habitantes o más y excluye Madrid, Cataluña, Canarias y Baleares; para
+incluir una comunidad excluida hay que pasar `--comunidad` (repetible) con **todas** las que se quieran.
 
 ```bash
 python -m src.engine_api.nacional medir                       # solo ids: SKU gratuito
 python -m src.engine_api.nacional presupuesto                 # tiendas, páginas y coste previsto
 python -m src.engine_api.nacional pagar --max-usd 100         # GASTA DINERO; tope total del rastreo
 python -m src.engine_api.nacional pagar --solo-gratis         # se para al agotar la cuota del mes
-python -m src.engine_api.nacional exportar                    # CSV por comunidad/categoría + todas.csv
+python -m src.engine_api.nacional exportar                    # todas.xlsx, todas.csv y CSV por comunidad/categoría
 ```
 
-Las zonas con muchos resultados se dividen en 4 hasta esquivar el límite de 60 por búsqueda. El estado se
+`medir`, `presupuesto` y `exportar` no tienen coste. Las zonas con muchos resultados se dividen en 4 hasta esquivar el límite de 60 por búsqueda. El estado se
 guarda en `out/nacional/estado.db`, así que cualquier paso se puede cortar y reanudar.
