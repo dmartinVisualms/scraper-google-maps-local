@@ -5,7 +5,7 @@ Fases:
   A. Visita cada web una vez (una por dominio) y extrae señales, tecnología, email y CIF/NIF.
      Las que fallan se reintentan con navegador.
   B. Clasifica el tipo de negocio con reglas.
-  C. Solo con --llm: los dudosos pasan por Claude Haiku (claude -p, plan Team), en lotes.
+  C. Solo con --llm: los dudosos pasan por Claude Sonnet (claude -p, plan Team), en lotes.
   D. Puerta: solo los multimarca se puntúan; el resto queda 'descartado' o 'revision'.
 Las webs y las respuestas del LLM se guardan en cache/icp/: si se interrumpe, al relanzar
 sigue donde estaba. No usa ninguna API de pago (Instagram y DataForSEO, desactivados).
@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--archivo", action="store_true",
                         help="Leer las webs de Shopify de Common Crawl (copia pública) en vez de visitarlas")
     parser.add_argument("--llm", action="store_true",
-                        help="Pasar los dudosos por Claude Haiku; sin esto quedan en revisión")
+                        help="Pasar los dudosos por Claude Sonnet; sin esto quedan en revisión")
     return parser
 
 
@@ -470,7 +470,7 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
     if casos and not args.llm:
         LOGGER.info("LLM desactivado: %d webs dudosas quedan en revisión (relanza con --llm para clasificarlas)", len(casos))
     elif casos:
-        LOGGER.info("LLM: %d negocios dudosos a Claude Haiku en %d lotes", len(casos), -(-len(casos) // llm.BATCH))
+        LOGGER.info("LLM: %d negocios dudosos a Claude Sonnet en %d lotes", len(casos), -(-len(casos) // llm.BATCH))
         id_to_key = {v: k for k, v in by_id.items()}
 
         def guardar(lote: Dict[str, Clasificacion]) -> None:

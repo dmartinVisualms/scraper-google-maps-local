@@ -218,7 +218,7 @@
   <div style="position:fixed; top:6px; right:12px; background:#f59e0b; color:#1c1917; font-size:0.7rem; font-weight:700; letter-spacing:0.06em; padding:2px 8px; border-radius:0 0 6px 6px; z-index:1000;">ICP MULTIMARCA · :8001</div>
   <div class="topbar">
     <a href="/" class="back-link">← Volver</a>
-    <h1>Analizador de resultados <span style="font-size:0.6em; color:#f59e0b; font-weight:600;">· ICP Multimarca v0.9.10.14</span></h1>
+    <h1>Analizador de resultados <span style="font-size:0.6em; color:#f59e0b; font-weight:600;">· ICP Multimarca v0.9.10.15</span></h1>
   </div>
 
   <div class="card">
@@ -244,7 +244,7 @@
 
     <label style="display:flex; flex-direction:row; align-items:center; gap:0.5rem; margin-top:1rem;">
       <input type="checkbox" id="chk-llm" style="width:auto; margin:0;">
-      Pasar los dudosos por Claude Haiku (lento; sin marcar, quedan en revisión)
+      Pasar los dudosos por Claude Sonnet (lento; sin marcar, quedan en revisión)
     </label>
 
     <div class="actions">
@@ -454,7 +454,7 @@
         document.getElementById('scoring-total').textContent = `· ${crits.length} criterios, máx. ${total} pts`;
 
         let html = `<h3>Puerta: tipo de negocio</h3>
-          <div class="doc" style="font-size:0.78rem; color:#94a3b8">Antes de puntuar, cada negocio se clasifica a partir de su web (marcas del catálogo, página de tiendas, textos de franquicia o colección propia, sector). Los que no tienen web propia no se clasifican: van a la pestaña «Sin web». Los dudosos solo pasan por Claude Haiku si se marca la casilla.
+          <div class="doc" style="font-size:0.78rem; color:#94a3b8">Antes de puntuar, cada negocio se clasifica a partir de su web (marcas del catálogo, página de tiendas, textos de franquicia o colección propia, sector). Los que no tienen web propia no se clasifican: van a la pestaña «Sin web». Los dudosos solo pasan por Claude Sonnet si se marca la casilla.
           Solo se puntúan los <b style="color:#fbbf24">multimarca</b>. Los de <b>marca propia</b>, <b>marca propia con franquicias</b>, <b>franquiciados monomarca</b>, <b>no moda</b> y <b>clientes de Velfix</b> quedan como <b>descartado</b>; los <b>dudosos</b>, como <b>revisión</b> manual.
           Los negocios con <b>8 o más tiendas</b> (o en <code>config/cadenas.json</code>) llevan la etiqueta <b style="color:#fbbf24">CADENA</b> en la columna «etiqueta» y como máximo son P2: pueden ser objetivo aunque no sean el ICP principal.</div>
           <h3>Criterios</h3><table>`;

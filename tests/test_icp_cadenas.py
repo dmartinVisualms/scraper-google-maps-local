@@ -74,7 +74,7 @@ def test_cada_dominio_una_vez_salvo_los_compartidos(monkeypatch):
     assert [r["nombre"] for r in sin_web] == ["Cinco", "Seis"]
 
 
-def test_haiku_solo_con_llm_y_guarda_cada_lote(monkeypatch, tmp_path):
+def test_llm_solo_con_su_opcion_y_guarda_cada_lote(monkeypatch, tmp_path):
     from src.analyzer import cli
     from src.analyzer.icp import llm
     llamadas = []
@@ -119,3 +119,16 @@ def test_shopify_leida_a_medias_queda_pendiente(monkeypatch, tmp_path):
     cache.put("a.test", {"signals": Signals(web="https://a.test", ok=True).to_dict(), "error": "429"})
     out = asyncio.run(cli._fase_webs({"a.test": "https://a.test"}, cache, sin_shopify=True))
     assert out["a.test"]["error"] == "pendiente" and not out["a.test"]["signals"]["ok"]
+
+
+def test_llm_se_detiene_si_no_responde(monkeypatch):
+    from src.analyzer.icp import llm
+    n = []
+
+    async def vacio(casos, timeout_s=180):
+        n.append(1)
+        return {}
+
+    monkeypatch.setattr(llm, "_run_batch", vacio)
+    assert asyncio.run(llm.classify_with_llm([{"id": str(i)} for i in range(300)])) == {}
+    assert llm.MAX_LOTES_FALLIDOS <= len(n) <= llm.MAX_LOTES_FALLIDOS + 2  # los que ya estaban en marcha

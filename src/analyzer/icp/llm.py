@@ -1,4 +1,4 @@
-"""Paso con LLM para los negocios dudosos: Claude Haiku 5.5 vía `claude -p`.
+"""Paso con LLM para los negocios dudosos: Claude Sonnet 5.6 vía `claude -p`.
 
 Usa el login del plan Team de Claude Code (sin API key). Se lanza desde una
 carpeta vacía para no cargar el CLAUDE.md ni los hooks del proyecto, y sin
@@ -18,11 +18,13 @@ from src.analyzer.icp.rules import TIPOS, Clasificacion
 
 LOGGER = logging.getLogger(__name__)
 
-MODEL = "claude-haiku-5-5"
-# Haiku pone 0,7 a conclusiones con indicios débiles (p. ej. O'ruan → marca_propia por
+# Comparados el 2026-12-24 con 50 dudosos: Sonnet decide 20 y Haiku 13, sin errores ninguno.
+MODEL = "claude-sonnet-5-6"
+# El modelo pone 0,7 a conclusiones con indicios débiles (p. ej. O'ruan → marca_propia por
 # el nombre de la web); solo se acepta su decisión con confianza alta.
 UMBRAL_ACEPTAR_LLM = 0.8
 BATCH = 10
+MAX_LOTES_FALLIDOS = 5  # seguidos: límite del plan agotado o sesión caducada
 _CWD = Path(__file__).resolve().parents[3] / "cache" / "icp" / "llm_cwd"
 
 SCHEMA = {
@@ -122,9 +124,21 @@ async def classify_with_llm(casos: List[dict], concurrency: int = 3,
     lotes = [casos[i:i + BATCH] for i in range(0, len(casos), BATCH)]
     sem = asyncio.Semaphore(concurrency)
 
+    hechos = fallidos = 0
+
     async def run(lote):
+        nonlocal hechos, fallidos
         async with sem:
+            if fallidos >= MAX_LOTES_FALLIDOS:
+                return {}
             res = await _run_batch(lote)
+        hechos += 1
+        fallidos = 0 if res else fallidos + 1
+        if fallidos == MAX_LOTES_FALLIDOS:
+            LOGGER.warning("LLM: %d lotes seguidos sin respuesta; se deja aquí. Lo clasificado está guardado: "
+                           "al relanzar sigue con el resto.", fallidos)
+        if hechos % 10 == 0 or hechos == len(lotes):
+            LOGGER.info("LLM: %d/%d lotes", hechos, len(lotes))
         if al_terminar_lote:
             al_terminar_lote(res)
         return res
