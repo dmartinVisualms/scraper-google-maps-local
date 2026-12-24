@@ -46,3 +46,10 @@ def test_is_excluded_solo_palabra_completa():
         assert is_excluded(nombre, brands) is False, nombre
     for nombre in ("ZARA Home", "Zara-Vigo", "D'Anna", "H&M", "Tienda El@s"):
         assert is_excluded(nombre, brands) is True, nombre
+
+
+def test_is_excluded_ignora_tildes_pero_no_la_enye():
+    brands = ["Atmósfera Sport", "Purificacion Garcia", "Mariña", "O´Ruan"]
+    for nombre in ("Atmosfera Sport Moaña", "Purificación García", "MARIÑA", "O'ruan", "O’Ruan"):
+        assert is_excluded(nombre, brands) is True, nombre
+    assert is_excluded("Marina Rinaldi", brands) is False
