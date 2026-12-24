@@ -104,6 +104,14 @@ async def browser_fetcher(concurrency: int = 4) -> AsyncIterator[Fetcher]:
         browser = await pw.chromium.launch(headless=True)
         ctx = await browser.new_context(user_agent=USER_AGENT, locale="es-ES", ignore_https_errors=True)
 
+        async def sin_pesados(route):  # solo interesa el HTML
+            if route.request.resource_type in ("image", "media", "font"):
+                await route.abort()
+            else:
+                await route.continue_()
+
+        await ctx.route("**/*", sin_pesados)
+
         async def fetch(url: str):
             async with sem:
                 page = await ctx.new_page()

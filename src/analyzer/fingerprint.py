@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Optional, Tuple
+from urllib.parse import urlparse
 
 LOGGER = logging.getLogger(__name__)
 
-# Platform fingerprints: list of (platform_name, signature_substring)
+# Platform fingerprints: list of (platform_name, subcadena o expresión regular)
 _PLATFORMS = [
     ("Shopify",      "cdn.shopify.com"),
     ("WooCommerce",  "woocommerce"),
@@ -14,8 +16,7 @@ _PLATFORMS = [
     ("Velfix",       "velfix.es"),
     ("Velfix",       "meigasoft"),
     ("Velfix",       "vweb_web_configs"),
-    ("Magento",      "mage/"),
-    ("Magento",      "Magento"),
+    ("Magento",      re.compile(r"(?<![A-Za-z])mage/|Magento")),  # sin letra delante: «image/png» no es Magento
     ("Squarespace",  "static.squarespace.com"),
     ("Wix",          "static.wixstatic.com"),
     ("Webflow",      "webflow.com"),
@@ -33,13 +34,36 @@ _STORE_INDICATORS = [
     "data-product-id",
 ]
 
-# Domains considered "social" (not a real website)
-_SOCIAL_DOMAINS = ("instagram.com", "facebook.com", "fb.com")
+# Dominios que no son la web propia del negocio: redes, mensajería, listas de enlaces,
+# fichas de Google, marketplaces y directorios. Cuentan también sus subdominios.
+_SOCIAL_DOMAINS = (
+    "instagram.com", "facebook.com", "fb.com", "fb.me", "tiktok.com", "youtube.com", "youtu.be",
+    "pinterest.com", "pinterest.es", "twitter.com", "x.com", "threads.net", "linkedin.com",
+    "wa.me", "wa.link", "whatsapp.com", "t.me", "linktr.ee", "beacons.ai",
+    "g.page", "google.com", "google.es", "googleadservices.com",
+    "wallapop.com", "vinted.es", "milanuncios.com", "etsy.com",
+    "bodas.net", "guiademalaga.net", "somostucomercio.com", "komerco.es", "serveisactius.cat",
+)
+# Un mismo dominio para negocios sin relación: cada URL es una web distinta.
+_SHARED_HOSTS = ("sites.google.com", "bit.ly", "cutt.ly", "tinyurl.com", "goo.gl")
+
+
+def _en_dominio(url: str, dominios: Tuple[str, ...]) -> bool:
+    try:
+        host = (urlparse(url if "//" in url else f"https://{url}").hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == d or host.endswith("." + d) for d in dominios)
 
 
 def is_social_url(url: str) -> bool:
-    """Devuelve True si la URL es de una red social (no se analiza)."""
-    return any(d in url.lower() for d in _SOCIAL_DOMAINS)
+    """True si la URL no es una web propia (red social, WhatsApp, directorio…): no se analiza."""
+    return _en_dominio(url, _SOCIAL_DOMAINS) and not is_shared_host(url)
+
+
+def is_shared_host(url: str) -> bool:
+    """True si el dominio lo comparten negocios sin relación (acortadores, Google Sites)."""
+    return _en_dominio(url, _SHARED_HOSTS)
 
 
 def detect_platform(html: str) -> Tuple[bool, Optional[str]]:
@@ -50,7 +74,7 @@ def detect_platform(html: str) -> Tuple[bool, Optional[str]]:
         the platform name if known, or "Desconocida" if store but unknown platform.
     """
     for platform_name, signature in _PLATFORMS:
-        if signature in html:
+        if signature.search(html) if hasattr(signature, "search") else signature in html:
             return (True, platform_name)
 
     html_lower = html.lower()

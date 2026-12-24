@@ -4,7 +4,8 @@ Uso: python -m scripts.icp_rescore_report
 - Lee los CSV de ../scraper-google-maps-local/out/ (no los copia).
 - "Antes" = prioridad de la pestaña Análisis del XLSX que ya existe junto a cada CSV.
 - Escribe un XLSX ICP por fichero en out/ de esta versión y el informe en abm-tiendas/.
-- DataForSEO: un único límite de $1 para toda la ejecución.
+- No usa DataForSEO ni Instagram (desactivados en v0.9.10.10): al relanzarlo, los negocios sin web
+  quedan en la pestaña «Sin web» y se pierden los Instagram de los XLSX que ya hay en out/.
 """
 from __future__ import annotations
 
@@ -21,7 +22,6 @@ import openpyxl
 
 from src.analyzer.cli import _dedup_rows, _read_csv, analyze, write_xlsx
 from src.analyzer.scoring import _GENERIC_BRAND_WORDS, _brand_key
-from src.analyzer.instagram import DataForSeoBudget, _dataforseo_creds, default_max_usd
 from src.utils.logging import setup_logging
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -110,10 +110,7 @@ def _md_cell(s) -> str:
 
 async def main() -> None:
     args = argparse.Namespace(brands_path=str(ROOT / "config" / "excluded_brands.json"),
-                              refresh=False, no_llm=False, dataforseo_max_usd=None,
-                              ig_solo_cache=True)  # Instagram: solo lo ya pagado
-    creds = _dataforseo_creds()
-    budget = DataForSeoBudget(default_max_usd()) if creds else None
+                              refresh=False, llm=True, concurrency=40)
     ICP_OUT.mkdir(exist_ok=True)
 
     resumen, salen, nuevos_p1, cadenas = [], [], [], []
@@ -122,11 +119,9 @@ async def main() -> None:
         rows = _dedup_rows(_read_csv(str(MAIN_OUT / f"{name}.csv")))
         old = _old_priorities(MAIN_OUT / f"{name}.xlsx")
         # Búsqueda de web en Google solo para los que eran P1/P2 en la versión normal (decisión 2026-11-09).
-        p12 = {k for k, v in old.items() if v[0] in ("P1", "P2")}
-        args.buscar_web = lambda row, p12=p12: _key(row) in p12
-        res = await analyze(rows, args, ig_budget=budget)
+        res, sin_web = await analyze(rows, args)
         fuentes.update(r.get("web_fuente") or "sin web" for r in res)
-        write_xlsx(str(ICP_OUT / f"{name}_icp.xlsx"), rows, res)
+        write_xlsx(str(ICP_OUT / f"{name}_icp.xlsx"), rows, res, sin_web)
 
         prio = Counter(str(r["prioridad"]) for r in res)
         tipos = Counter(r["tipo_negocio"] for r in res)
@@ -145,12 +140,9 @@ async def main() -> None:
     grupos = agrupar_cadenas(cadenas)
     random.seed(42)
     muestra = random.sample(nuevos_p1, min(10, len(nuevos_p1)))
-    gasto = budget.spent if budget else 0.0
-    pendientes = budget.pending if budget else 0
 
     L = [f"# Informe: nueva puntuación con el analizador ICP Multimarca",
-         "", f"Fecha: {date.today().isoformat()} · Versión ICP 0.9.10.x · DataForSEO gastado en esta ejecución: ${gasto:.2f}"
-         + (f" (quedaron {pendientes} negocios sin web sin buscar por el límite de $1)" if pendientes else ""),
+         "", f"Fecha: {date.today().isoformat()} · Versión ICP 0.9.10.x",
          "", "«Antes» es la prioridad del XLSX que ya existía junto a cada CSV, calculada con la versión normal.",
          "", "## Resumen por fichero", "",
          "| Fichero | Negocios | P1 antes | P1 ahora | Multimarca | Descartados | Revisión | Etiqueta CADENA |",
@@ -164,8 +156,7 @@ async def main() -> None:
     for *_, t in resumen:  # noqa: B007
         tipos_tot.update(t)
     L += ["", "## De dónde sale la web analizada", "",
-          "«otro local»: web de otro local de la misma cadena. «google»: búsqueda «nombre municipio» "
-          "(solo para los que eran P1/P2 en la versión normal).", "", "| Origen | Negocios |", "|---|---|"]
+          "«otro local»: web de otro local de la misma cadena.", "", "| Origen | Negocios |", "|---|---|"]
     L += [f"| {f} | {n} |" for f, n in fuentes.most_common()]
     L += ["", "## Tipos de negocio (todos los ficheros)", "", "| Tipo | Negocios |", "|---|---|"]
     L += [f"| {t} | {n} |" for t, n in tipos_tot.most_common()]

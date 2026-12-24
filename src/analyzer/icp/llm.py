@@ -12,7 +12,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Dict, List
+from typing import Callable, Dict, List, Optional
 
 from src.analyzer.icp.rules import TIPOS, Clasificacion
 
@@ -114,14 +114,20 @@ async def _run_batch(casos: List[dict], timeout_s: int = 180) -> Dict[str, Clasi
     return parse_response(stdout.decode(errors="replace"))
 
 
-async def classify_with_llm(casos: List[dict], concurrency: int = 3) -> Dict[str, Clasificacion]:
-    """casos: [{id, nombre, municipio, categoria, web, texto}]. Devuelve {id: Clasificacion}."""
+async def classify_with_llm(casos: List[dict], concurrency: int = 3,
+                            al_terminar_lote: Optional[Callable[[Dict[str, Clasificacion]], None]] = None,
+                            ) -> Dict[str, Clasificacion]:
+    """casos: [{id, nombre, municipio, categoria, web, texto}]. Devuelve {id: Clasificacion}.
+    `al_terminar_lote` recibe cada lote en cuanto llega, para guardarlo aunque se interrumpa."""
     lotes = [casos[i:i + BATCH] for i in range(0, len(casos), BATCH)]
     sem = asyncio.Semaphore(concurrency)
 
     async def run(lote):
         async with sem:
-            return await _run_batch(lote)
+            res = await _run_batch(lote)
+        if al_terminar_lote:
+            al_terminar_lote(res)
+        return res
 
     out: Dict[str, Clasificacion] = {}
     for res in await asyncio.gather(*(run(lote) for lote in lotes)):

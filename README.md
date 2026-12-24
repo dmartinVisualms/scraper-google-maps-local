@@ -1,6 +1,6 @@
-# Google Maps Scraper `v0.9.10.9` · Versión Especial ICP Multimarca
+# Google Maps Scraper `v0.9.10.10` · Versión Especial ICP Multimarca
 
-> **Versión Especial ICP Multimarca.** El analizador clasifica cada negocio (multimarca, marca propia, marca propia con franquicias, franquiciado monomarca, no moda, dudoso) antes de puntuar, y solo puntúa los multimarca. Señales: marcas del catálogo de su web, página de tiendas (locales reales por código postal), textos de franquicia o colección propia y sector; sin web, fragmentos de Instagram vía DataForSEO (máx. $1 por ejecución). Los dudosos pasan por Claude Haiku 5.5 con `claude -p` y el login del plan Team. Configuración: `config/icp_marcas.json`, `config/scoring_weights.json`, `config/clientes_velfix.json`; el Avatar 4 está en `config/scoring_avatars_franquicias.json`. Plan: `abm-tiendas/plan-analizador-icp.md`.
+> **Versión Especial ICP Multimarca.** El analizador clasifica cada negocio (multimarca, marca propia, marca propia con franquicias, franquiciado monomarca, no moda, dudoso) antes de puntuar, y solo puntúa los multimarca. Señales: marcas del catálogo de su web, página de tiendas (locales reales por código postal), textos de franquicia o colección propia y sector. Los negocios sin web propia no se analizan: van a la pestaña «Sin web». Con `--llm`, los dudosos pasan por Claude Haiku 5.5 con `claude -p` y el login del plan Team; sin él quedan en revisión. Configuración: `config/icp_marcas.json`, `config/scoring_weights.json`, `config/clientes_velfix.json`; el Avatar 4 está en `config/scoring_avatars_franquicias.json`. Plan: `abm-tiendas/plan-analizador-icp.md`.
 
 
 Scraper de negocios de Google Maps con interfaz web integrada. Extrae nombre, teléfono, dirección, web, valoración y categoría de los resultados de búsqueda y los exporta a CSV.
@@ -118,17 +118,25 @@ Procesa el CSV generado por el scraper para detectar qué negocios tienen tienda
 ```bash
 # Se lanza automáticamente desde la interfaz web (botón 🔍 en el historial)
 # También ejecutable directamente:
-python -m src.analyzer.cli --csv-path out/fichero.csv
+python -m src.analyzer.cli --csv-path out/fichero.csv      # escribe out/fichero_analisis.xlsx
+# Solo una comunidad (se puede repetir), pasando los dudosos por Claude Haiku:
+python -m src.analyzer.cli --csv-path todas.csv --comunidad "La Rioja" --llm --xlsx-path out/nacional/la_rioja_analisis.xlsx
 ```
 
 ### Qué hace
 
-1. **Filtra marcas** — excluye cadenas configuradas en `config/excluded_brands.json` (coincidencia de subcadena, sin distinguir mayúsculas)
-2. **Detecta tecnología** — descarga el HTML de cada web y busca firmas de plataformas conocidas
-3. **Calcula scoring de prioridad comercial** — puntúa 0–100 cada negocio sobre 5 criterios y lo agrupa en tramos P1–P4 (ver más abajo)
-4. **Genera XLSX** — fichero con dos pestañas:
-   - `Datos originales`: copia fiel del CSV
-   - `Análisis`: registros no filtrados con columnas `es_tienda` (Sí/No/–), `tecnologia`, `prioridad` (P1–P4), `puntuacion` (0–100) y `justificacion` (desglose legible)
+1. **Filtra marcas** — excluye las de `config/excluded_brands.json`, como palabra completa y sin distinguir mayúsculas («Zara» no excluye «Zaragoza»)
+2. **Aparta los negocios sin web propia** — sin web, o solo con redes sociales, WhatsApp, listas de enlaces o directorios
+3. **Visita cada web una vez** (una por dominio, 40 a la vez) — tecnología, marcas del catálogo, tiendas, email y CIF/NIF. Las que fallan se reintentan con navegador, salvo si el dominio no existe
+4. **Clasifica con reglas**; los dudosos quedan en revisión o, con `--llm`, pasan por Claude Haiku
+5. **Calcula el scoring** — puntúa 0–100 los multimarca y los agrupa en tramos P1–P4 (ver más abajo)
+6. **Genera XLSX** con las pestañas `Datos originales`, `Análisis` y `Sin web`
+
+El avance se guarda en `cache/icp/webs.db`: si se interrumpe, al relanzar el mismo comando sigue donde estaba. `--refresh` vuelve a visitar todo.
+
+### CIF/NIF
+
+Se busca en la portada y, si no está, en un máximo de 3 páginas legales (aviso legal, privacidad, condiciones, otras). Solo se aceptan números con dígito de control válido. Columnas: `cif_nif`, `cif_tipo` (`Empresa` o `Persona física`) y `cif_url` (página de donde sale). El NIF de un autónomo es un dato personal: tenerlo en cuenta (RGPD) antes de usarlo.
 
 ### Plataformas detectadas
 
@@ -161,24 +169,9 @@ El analizador añade una columna `email` a la pestaña Análisis:
 - **Email real** — primer email "humano" encontrado en el HTML de la web (`mailto:` o texto plano). Filtra falsos positivos comunes: nombres de fichero (`logo@2x.png`, `font@1x.woff2`), DSN de Sentry, `noreply@…`, etc.
 - **Email ficticio** — si no se encuentra ninguno (o el negocio no tiene web), se genera `vmarketing@<slug>.com` donde `<slug>` es el nombre del negocio normalizado a ASCII y sin caracteres no válidos en direcciones de correo. Ej: "Joyería Águila & Co. (Vigo)" → `vmarketing@joyeriaaguilacovigo.com`.
 
-### Instagram del negocio
+### Instagram y DataForSEO: desactivados
 
-El analizador añade dos columnas a la pestaña Análisis:
-
-- **`instagram`** — URL del perfil (`https://instagram.com/<handle>`) o vacío.
-- **`instagram_fuente`** — `web` (extraído del HTML del negocio), `dataforseo` (encontrado por búsqueda en Google vía SERP API), o `-` (no localizado).
-
-Flujo: primero se parsea el HTML ya descargado para fingerprint buscando enlaces a `instagram.com/<handle>` (filtrando rutas reservadas como `/p/`, `/reel/`, etc.). Si no aparece ninguno, se consulta **DataForSEO SERP API** con la query `site:instagram.com "<nombre>" "<municipio>"`. Google devuelve los enlaces cifrados, así que el usuario se lee del título del resultado de perfil (`Nombre (@usuario) - Instagram`) y solo se acepta si coincide con el nombre del negocio.
-
-El fallback SERP se activa solo si hay credenciales en `.env`:
-
-```
-DATAFORSEO_LOGIN=tu_email@cuenta.com
-DATAFORSEO_PASSWORD=tu_api_password
-DATAFORSEO_MAX_USD_PER_RUN=1   # gasto máximo por ejecución, en USD
-```
-
-Coste medido: **$0,01 por búsqueda** (endpoint `/serp/google/organic/live/regular`). Al llegar al límite, el analizador deja de buscar y la página del analizador muestra cuántos negocios quedan y cuánto costaría seguir, con un botón para ampliar el límite tras confirmarlo. Las búsquedas ya pagadas se guardan en `cache/instagram_search.json` y no se repiten. Sin credenciales el analizador funciona igual pero sin fallback (solo extracción de HTML).
+Desde la v0.9.10.10 el analizador no busca el Instagram del negocio ni usa DataForSEO. El código sigue en `src/analyzer/instagram.py` y `buscar_web_google()` (`src/analyzer/icp/web_finder.py`), sin que nadie lo llame.
 
 ### Avatares comerciales por defecto
 
@@ -190,7 +183,7 @@ Coste medido: **$0,01 por búsqueda** (endpoint `/serp/google/organic/live/regul
 
 ### Métricas en tiempo real
 
-La interfaz web muestra durante el análisis: Filtrados / Analizados / Tiendas / Sin web·Error.
+La interfaz web muestra durante el análisis: Filtrados / Analizados / Tiendas / Web no accesible / Sin web.
 
 ## Formato de salida (CSV)
 

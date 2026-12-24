@@ -14,12 +14,10 @@ from unidecode import unidecode
 
 # Patrón pragmático para localizar emails en HTML. No pretende ser RFC 5322
 # completo — sólo capturar el formato común que aparece en webs de pymes.
-_EMAIL_RE = re.compile(
-    r"[a-zA-Z0-9](?:[a-zA-Z0-9._+\-]*[a-zA-Z0-9])?"
-    r"@"
-    r"[a-zA-Z0-9](?:[a-zA-Z0-9.\-]*[a-zA-Z0-9])?"
-    r"\.[a-zA-Z]{2,}"
-)
+# Se busca a los lados de cada «@»: un único patrón sobre todo el HTML tarda minutos
+# cuando la página lleva imágenes incrustadas en base64.
+_LOCAL_RE = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9._+\-]*[a-zA-Z0-9])?$")
+_DOMAIN_RE = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9.\-]*[a-zA-Z0-9])?\.[a-zA-Z]{2,}")
 
 # Extensiones de fichero que delatan falsos positivos como `logo@2x.png`
 _FILE_EXTENSIONS = {
@@ -41,9 +39,14 @@ def extract_email_from_html(html: Optional[str]) -> Optional[str]:
     """Devuelve el primer email "humano" encontrado en el HTML, o None."""
     if not html:
         return None
-    for match in _EMAIL_RE.finditer(html):
-        candidate = match.group(0)
-        local, _, domain = candidate.rpartition("@")
+    for arroba in re.finditer("@", html):
+        i = arroba.start()
+        m_local = _LOCAL_RE.search(html[max(0, i - 64):i])
+        m_domain = _DOMAIN_RE.match(html[i + 1:i + 255])
+        if not m_local or not m_domain:
+            continue
+        local, domain = m_local.group(0), m_domain.group(0)
+        candidate = f"{local}@{domain}"
         ext = domain.rsplit(".", 1)[-1].lower()
         if ext in _FILE_EXTENSIONS:
             continue

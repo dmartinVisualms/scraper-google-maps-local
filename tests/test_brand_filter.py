@@ -38,3 +38,11 @@ def test_load_brands_empty_file(tmp_path):
     config = tmp_path / "brands.json"
     config.write_text(json.dumps({}), encoding="utf-8")
     assert load_brands(str(config)) == []
+
+
+def test_is_excluded_solo_palabra_completa():
+    brands = ["Zara", "Anna", "H&M", "El@s", ""]
+    for nombre in ("Moda Zaragoza", "Savannah", "Tienda cualquiera"):
+        assert is_excluded(nombre, brands) is False, nombre
+    for nombre in ("ZARA Home", "Zara-Vigo", "D'Anna", "H&M", "Tienda El@s"):
+        assert is_excluded(nombre, brands) is True, nombre

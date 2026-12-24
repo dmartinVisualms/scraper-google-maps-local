@@ -177,7 +177,7 @@ async def analyze_page(job_id: str) -> HTMLResponse:
 
 
 @app.post("/run-analyze/{job_id}")
-async def run_analyze(job_id: str, max_usd: Optional[float] = None) -> dict:
+async def run_analyze(job_id: str, llm: bool = False) -> dict:
     job = jobs.get(job_id)
     if not job:
         return {"error": "job not found"}
@@ -197,10 +197,11 @@ async def run_analyze(job_id: str, max_usd: Optional[float] = None) -> dict:
     cmd = [
         sys.executable, "-u", "-m", "src.analyzer.cli",
         "--csv-path", csv_output,
+        "--xlsx-path", xlsx_output,
         "--brands-path", "config/excluded_brands.json",
     ]
-    if max_usd is not None:
-        cmd += ["--dataforseo-max-usd", str(max_usd)]
+    if llm:
+        cmd.append("--llm")
 
     async def run() -> None:
         proc = await asyncio.create_subprocess_exec(

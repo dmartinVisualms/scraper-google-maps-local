@@ -95,3 +95,11 @@ def test_get_email_falls_back_to_fictitious():
 def test_get_email_html_without_email_uses_fallback():
     html = "<html><body>Sin contacto aquí</body></html>"
     assert get_email(html, "Tienda Y") == "vmarketing@tienday.com"
+
+
+def test_html_con_base64_enorme_no_se_atasca():
+    import time
+    html = "A" * 1_000_000 + ' <a href="mailto:hola@tienda.es">'
+    t = time.perf_counter()
+    assert extract_email_from_html(html) == "hola@tienda.es"
+    assert time.perf_counter() - t < 1

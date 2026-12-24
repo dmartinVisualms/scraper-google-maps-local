@@ -1,12 +1,14 @@
 """Analizador ICP Multimarca.
 
 Fases:
-  A. Descarga en paralelo las webs (una vez por dominio) y extrae señales.
-  B. Clasifica el tipo de negocio con reglas. Para negocios sin web, toma los
-     fragmentos de Instagram de Google vía DataForSEO (con límite de gasto).
-  C. Los dudosos pasan por Claude Haiku (claude -p, plan Team), en lotes.
+  0. Aparta los negocios sin web propia (pestaña «Sin web») y excluye las marcas guardadas.
+  A. Visita cada web una vez (una por dominio) y extrae señales, tecnología, email y CIF/NIF.
+     Las que fallan se reintentan con navegador.
+  B. Clasifica el tipo de negocio con reglas.
+  C. Solo con --llm: los dudosos pasan por Claude Haiku (claude -p, plan Team), en lotes.
   D. Puerta: solo los multimarca se puntúan; el resto queda 'descartado' o 'revision'.
-Las señales y las respuestas del LLM se guardan en cache/icp/ para no repetirlas.
+Las webs y las respuestas del LLM se guardan en cache/icp/: si se interrumpe, al relanzar
+sigue donde estaba. No usa ninguna API de pago (Instagram y DataForSEO, desactivados).
 """
 from __future__ import annotations
 
@@ -16,25 +18,24 @@ import csv
 import hashlib
 import json
 import logging
+import sqlite3
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import openpyxl
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 from src.analyzer.brand_filter import is_excluded, load_brands
 from src.analyzer.email_extract import extract_email_from_html, fictitious_email
-from src.analyzer.fingerprint import detect_platform, is_social_url
+from src.analyzer.fingerprint import detect_platform, is_shared_host, is_social_url
 from src.analyzer.icp import llm
+from src.analyzer.icp.fiscal import VACIO as SIN_CIF, extraer_cif
 from src.analyzer.icp.fetch import USER_AGENT, make_live_fetcher
 from src.analyzer.icp.rules import UMBRAL_LLM, Clasificacion, classify, load_marcas_config, norm
 from src.analyzer.icp.signals import PROVINCIAS, Signals, extract_signals
-from src.analyzer.icp.web_finder import browser_fetcher, buscar_web_google
-from src.analyzer.instagram import (
-    DataForSeoBudget, SearchCache, _dataforseo_creds, default_max_usd,
-    extract_instagram_from_html, resolve_instagram_with_snippets,
-)
+from src.analyzer.icp.web_finder import browser_fetcher
 from src.analyzer.scoring import (
     compute_score, coords_from_maps_url, count_stores_by_brand, load_avatares,
     load_eci_locations, load_weights, num_tiendas_for, _brand_key, _GENERIC_BRAND_WORDS,
@@ -48,6 +49,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 _CACHE_DIR = _ROOT / "cache" / "icp"
 _CLIENTES = _ROOT / "config" / "clientes_velfix.json"
 _CADENAS = _ROOT / "config" / "cadenas.json"
+NAVEGADOR_A_LA_VEZ = 8
 CADENA_MIN = 8  # tiendas a partir de las cuales se etiqueta como CADENA (nunca P1)
 
 # Columnas del CSV que se omiten en la pestaña "Análisis" (siguen en "Datos originales").
@@ -64,14 +66,15 @@ _TIPO_LABEL = {
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Google Maps Scraper — Analizador ICP Multimarca")
     parser.add_argument("--csv-path", required=True, help="Ruta al CSV de entrada")
-    parser.add_argument("--xlsx-path", default=None, help="Ruta del XLSX de salida (por defecto, junto al CSV)")
-    parser.add_argument(
-        "--dataforseo-max-usd", type=float, default=None,
-        help="Gasto máximo en DataForSEO por ejecución (USD). Default: DATAFORSEO_MAX_USD_PER_RUN o 1.0",
-    )
+    parser.add_argument("--xlsx-path", default=None,
+                        help="Ruta del XLSX de salida (por defecto, <csv>_analisis.xlsx)")
+    parser.add_argument("--comunidad", action="append", default=[],
+                        help="Analizar solo esta comunidad (columna «comunidad» del CSV). Se puede repetir")
+    parser.add_argument("--concurrency", type=int, default=40, help="Webs a la vez")
     parser.add_argument("--brands-path", default="config/excluded_brands.json")
     parser.add_argument("--refresh", action="store_true", help="Ignorar la caché de webs y del LLM")
-    parser.add_argument("--no-llm", action="store_true", help="No usar el paso con LLM (los dudosos quedan en revisión)")
+    parser.add_argument("--llm", action="store_true",
+                        help="Pasar los dudosos por Claude Haiku; sin esto quedan en revisión")
     return parser
 
 
@@ -103,6 +106,13 @@ def _host(web: str) -> str:
     return urlparse(web).netloc.lower().replace("www.", "")
 
 
+def _clave_web(web: str) -> str:
+    """Identifica la web: el dominio o, si lo comparten negocios sin relación, la URL entera."""
+    if is_shared_host(web):
+        return web.split("://", 1)[-1].replace("www.", "", 1).rstrip("/")
+    return _host(web)
+
+
 class JsonCache:
     """Caché JSON en disco. ponytail: un fichero por tipo, reescrito al guardar;
     pasar a SQLite si crece por encima de unas decenas de MB."""
@@ -127,69 +137,135 @@ class JsonCache:
         tmp.replace(self.path)
 
 
-async def _fase_webs(hosts: Dict[str, str], cache: JsonCache, concurrency: int = 8,
+class WebCache:
+    """Caché de webs en SQLite: guardar no reescribe todo el fichero (son decenas de miles)."""
+
+    def __init__(self, path: Path, enabled: bool = True) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.enabled = enabled
+        self.db = sqlite3.connect(str(path))
+        self.db.execute("CREATE TABLE IF NOT EXISTS web (clave TEXT PRIMARY KEY, datos TEXT NOT NULL)")
+
+    def get(self, key: str) -> Optional[dict]:
+        if not self.enabled:
+            return None
+        fila = self.db.execute("SELECT datos FROM web WHERE clave = ?", (key,)).fetchone()
+        return json.loads(fila[0]) if fila else None
+
+    def put(self, key: str, value: dict) -> None:
+        self.db.execute("INSERT OR REPLACE INTO web VALUES (?, ?)", (key, json.dumps(value, ensure_ascii=False)))
+
+    def delete(self, key: str) -> None:
+        self.db.execute("DELETE FROM web WHERE clave = ?", (key,))
+
+    def save(self) -> None:
+        self.db.commit()
+
+
+# Fallos que un navegador no arregla: el dominio no existe, rechaza la conexión o no hay página.
+_SIN_REMEDIO = {"dns", "404", "410", "ClientConnectorError"}
+MAX_FALLOS_SEGUIDOS = 100
+
+
+class SinConexion(RuntimeError):
+    pass
+
+
+async def _analizar_web(web: str, fetch) -> dict:
+    sig, html = await extract_signals(web, fetch)
+    if html and is_social_url(sig.final_url):  # el dominio solo redirige a su Instagram, WhatsApp…
+        sig, html = Signals(web=web, final_url=sig.final_url), None
+    is_store, platform = detect_platform(html) if html else (False, None)
+    return {
+        "signals": sig.to_dict(),
+        "es_tienda": ("Sí" if is_store else "No") if html else "-",
+        "tecnologia": (platform or "-") if html else "-",
+        "email": extract_email_from_html(html),
+        **(await extraer_cif(html, sig.final_url, fetch)),
+    }
+
+
+async def _fase_webs(hosts: Dict[str, str], cache: WebCache, concurrency: int = 40,
                      navegador: bool = True) -> Dict[str, dict]:
-    """Para cada dominio: señales + datos de la portada (plataforma, email, Instagram).
-    Las webs que fallan con aiohttp (403, JS) se reintentan una vez con Chromium."""
+    """Para cada web: señales, plataforma, email y CIF. Las que fallan con aiohttp
+    (403, tiempo agotado…) se reintentan una vez con Chromium."""
     import aiohttp
 
     out: Dict[str, dict] = {}
-    pending = {h: w for h, w in hosts.items() if cache.get(h) is None}
     for h in hosts:
-        if h not in pending:
-            out[h] = cache.get(h)
-    LOGGER.info("Webs: %d dominios (%d en caché, %d por descargar)", len(hosts), len(out), len(pending))
+        hit = cache.get(h)
+        if hit is not None:
+            out[h] = hit
+    pending = {h: w for h, w in hosts.items() if h not in out}
+    LOGGER.info("Webs: %d distintas (%d en caché, %d por descargar)", len(hosts), len(out), len(pending))
+    errores: Dict[str, str] = {}
 
-    async def pasada(todo: Dict[str, str], fetch, sem, etiqueta: str) -> None:
-        done = 0
+    async def pasada(todo: Dict[str, str], fetch, n: int, etiqueta: str) -> None:
+        done, t0 = 0, time.perf_counter()
+        racha: List[str] = []
+        cola = iter(todo.items())
 
-        async def one(host: str, web: str) -> None:
+        async def trabajador() -> None:
             nonlocal done
-            async with sem:
-                sig, html = await extract_signals(web, fetch)
-            is_store, platform = detect_platform(html) if html else (False, None)
-            entry = {
-                "signals": sig.to_dict(),
-                "es_tienda": ("Sí" if is_store else "No") if html else "-",
-                "tecnologia": (platform or "-") if html else "-",
-                "email": extract_email_from_html(html),
-                "instagram": extract_instagram_from_html(html) or "",
-                "ts": int(time.time()),
-                "navegador": etiqueta == "navegador",
-            }
-            out[host] = entry
-            cache.put(host, entry)
-            done += 1
-            if done % 25 == 0 or done == len(todo):
-                LOGGER.info("Webs analizadas (%s): %d/%d", etiqueta, done, len(todo))
-                cache.save()
+            for host, web in cola:
+                try:
+                    entry = await _analizar_web(web, fetch)
+                except Exception as exc:  # noqa: BLE001 — una web rara no debe parar el resto
+                    LOGGER.warning("Error analizando %s: %s", web, exc)
+                    entry = {"signals": Signals(web=web).to_dict(), "es_tienda": "-", "tecnologia": "-",
+                             "email": None, **SIN_CIF}
+                entry.update(ts=int(time.time()), navegador=etiqueta == "navegador",
+                             error="" if entry["signals"]["ok"] else errores.get(web, ""))
+                out[host] = entry
+                cache.put(host, entry)
+                if entry["signals"]["ok"]:
+                    racha.clear()
+                else:
+                    racha.append(host)
+                    if len(racha) >= MAX_FALLOS_SEGUIDOS:
+                        for h in racha:
+                            cache.delete(h)
+                        cache.save()
+                        raise SinConexion(f"{len(racha)} webs seguidas sin respuesta: parece que no hay conexión. "
+                                          "Lo anterior está guardado; vuelve a lanzar el análisis para seguir.")
+                done += 1
+                if done % 25 == 0 or done == len(todo):
+                    cache.save()
+                    resto = (time.perf_counter() - t0) / done * (len(todo) - done)
+                    LOGGER.info("Webs analizadas (%s): %d/%d · quedan ~%d min", etiqueta, done, len(todo), round(resto / 60))
 
-        await asyncio.gather(*(one(h, w) for h, w in todo.items()))
+        tareas = [asyncio.create_task(trabajador()) for _ in range(min(n, len(todo)))]
+        try:
+            await asyncio.gather(*tareas)
+        finally:
+            for t in tareas:
+                t.cancel()
+            await asyncio.gather(*tareas, return_exceptions=True)
+            cache.save()
 
     if pending:
-        async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT}) as session:
-            await pasada(pending, make_live_fetcher(session), asyncio.Semaphore(concurrency), "http")
+        conn = aiohttp.TCPConnector(limit=concurrency * 2, ttl_dns_cache=300)
+        async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT}, connector=conn) as session:
+            await pasada(pending, make_live_fetcher(session, errores=errores), concurrency, "http")
     fallidas = {h: hosts[h] for h in hosts
-                if not out[h]["signals"].get("ok") and not out[h].get("navegador")}
+                if not out[h]["signals"].get("ok") and not out[h].get("navegador")
+                and out[h].get("error") not in _SIN_REMEDIO and not is_social_url(out[h]["signals"].get("final_url", ""))}
     if navegador and fallidas:
-        LOGGER.info("Webs: reintentando %d dominios con navegador", len(fallidas))
+        LOGGER.info("Webs: reintentando %d con navegador", len(fallidas))
         try:
-            async with browser_fetcher() as fetch:
-                await pasada(fallidas, fetch, asyncio.Semaphore(4), "navegador")
+            async with browser_fetcher(NAVEGADOR_A_LA_VEZ) as fetch:
+                await pasada(fallidas, fetch, NAVEGADOR_A_LA_VEZ, "navegador")
+        except SinConexion:
+            raise
         except Exception as exc:  # noqa: BLE001 — sin Chromium el análisis sigue con lo que hay
             LOGGER.warning("Reintento con navegador no disponible: %s", exc)
-    cache.save()
     return out
 
 
-async def _recuperar_webs(kept: List[dict], webs: Dict[str, dict], web_cache: JsonCache,
-                          creds, budget: Optional[DataForSeoBudget], filtro=None) -> Dict[int, tuple]:
-    """Para negocios sin web legible devuelve {índice: (web, fuente)}.
-    1) la web de otro local de la misma cadena ('otro local'), gratis;
-    2) búsqueda «nombre municipio» en Google vía DataForSEO ('google'), solo si `filtro(row)`
-       es cierto (None = todos) y queda presupuesto. Las búsquedas pagadas se cachean."""
+def _webs_de_otro_local(kept: List[dict], webs: Dict[str, dict]) -> Dict[int, str]:
+    """{índice: web} para locales cuya web no se pudo leer pero otro local de la cadena sí la tiene."""
     def legible(web: str) -> bool:
-        return bool(web) and not is_social_url(web) and bool((webs.get(_host(web)) or {}).get("signals", {}).get("ok"))
+        return bool((webs.get(_clave_web(web)) or {}).get("signals", {}).get("ok"))
 
     def marca(row: dict) -> str:
         k = _brand_key(row.get("nombre", ""), row.get("municipio_origen") or "")
@@ -198,51 +274,10 @@ async def _recuperar_webs(kept: List[dict], webs: Dict[str, dict], web_cache: Js
     por_marca: Dict[str, str] = {}
     for row in kept:
         web = _norm_web(row.get("web", ""))
-        if legible(web) and marca(row):
+        if marca(row) and legible(web):
             por_marca.setdefault(marca(row), web)
-    web_de: Dict[int, tuple] = {}
-    buscar = []
-    for i, row in enumerate(kept):
-        if legible(_norm_web(row.get("web", ""))):
-            continue
-        if marca(row) in por_marca:
-            web_de[i] = (por_marca[marca(row)], "otro local")
-        elif filtro is None or filtro(row):
-            buscar.append(i)
-    LOGGER.info("Webs recuperadas de otro local de la cadena: %d", len(web_de))
-    if not buscar or not creds or budget is None:
-        return web_de
-
-    cache = JsonCache(_CACHE_DIR / "web_search.json", enabled=True)
-    sem = asyncio.Semaphore(5)
-    encontrados: Dict[int, str] = {}
-
-    async def una(i: int) -> None:
-        row = kept[i]
-        nombre, muni = row.get("nombre", ""), (row.get("municipio_origen") or "").strip()
-        key = f"{norm(nombre)}|{norm(muni)}"
-        hit = cache.get(key)
-        if hit is None:
-            if not budget.can_spend():
-                return
-            async with sem:
-                url, cost = await buscar_web_google(nombre, muni, creds)
-            budget.charge(cost)
-            hit = {"url": url or ""}
-            if cost > 0:
-                cache.put(key, hit)
-        if hit["url"]:
-            encontrados[i] = hit["url"]
-
-    LOGGER.info("Web en Google: buscando %d negocios", len(buscar))
-    await asyncio.gather(*(una(i) for i in buscar))
-    cache.save()
-    nuevos = {_host(w): w for w in encontrados.values() if _host(w) not in webs}
-    webs.update(await _fase_webs(nuevos, web_cache))
-    ok = {i: w for i, w in encontrados.items() if legible(w)}
-    web_de.update({i: (w, "google") for i, w in ok.items()})
-    LOGGER.info("Web en Google: %d encontradas, %d legibles (de %d buscadas)", len(encontrados), len(ok), len(buscar))
-    return web_de
+    return {i: por_marca[marca(row)] for i, row in enumerate(kept)
+            if marca(row) in por_marca and not legible(_norm_web(row.get("web", "")))}
 
 
 def _signals_from(entry: Optional[dict]) -> Optional[Signals]:
@@ -265,92 +300,80 @@ def _clientes() -> List[str]:
         return []
 
 
+def _es_cliente(nombre: str, clientes: List[str]) -> bool:
+    plano = norm(nombre).replace(" ", "")
+    return any(c and c in plano for c in clientes)
+
+
+def _etiqueta_cadena(n_tiendas: int, nombre: str, cadenas: List[str]) -> str:
+    """Cadenas de 8+ tiendas (o de la lista): pueden ser objetivo aunque no sean P1 o salgan descartadas."""
+    if n_tiendas >= CADENA_MIN:
+        return f"CADENA ({n_tiendas} tiendas)"
+    plano = norm(nombre).replace(" ", "")
+    return "CADENA (config/cadenas.json)" if any(c and c in plano for c in cadenas) else ""
+
+
 async def analyze(rows: List[dict], args: argparse.Namespace,
-                  ig_budget: Optional[DataForSeoBudget] = None) -> List[dict]:
-    """Devuelve las filas de la pestaña Análisis (incluye descartados y en revisión).
-    `ig_budget` permite compartir el límite de DataForSEO entre varios ficheros."""
+                  todas: Optional[List[dict]] = None) -> Tuple[List[dict], List[dict]]:
+    """Devuelve (filas de Análisis, filas de «Sin web»). `todas`: el CSV completo cuando `rows`
+    es solo una parte, para contar bien las tiendas de cada cadena."""
     brands = load_brands(args.brands_path)
     clientes = _clientes()
     cadenas = _cadenas()
     marcas_cfg = load_marcas_config()
     tipicas = {norm(x) for x in marcas_cfg.get("multimarca_tipicas", [])}
     weights, avatares, eci = load_weights(), load_avatares(), load_eci_locations()
-    brand_counts = count_stores_by_brand(rows, name_field="nombre")
-    metrics = {"filtered": 0, "analyzed": 0, "stores": 0, "errors": 0}
+    brand_counts = count_stores_by_brand(todas or rows, name_field="nombre")
+    metrics = {"filtered": 0, "analyzed": 0, "stores": 0, "errors": 0, "noweb": 0}
 
     # Filtro de marcas excluidas (cadenas y competidores): no entran en el análisis.
-    kept = []
+    kept, sin_web = [], []
     for row in rows:
-        if is_excluded(row.get("nombre", ""), brands):
+        nombre = row.get("nombre", "")
+        web = _norm_web(row.get("web", ""))
+        if is_excluded(nombre, brands):
             metrics["filtered"] += 1
-            LOGGER.info("[filtrado] %s", row.get("nombre", ""))
+            LOGGER.info("[filtrado] %s", nombre)
+        elif not web or is_social_url(web):
+            metrics["noweb"] += 1
+            n = num_tiendas_for(nombre, brand_counts, (row.get("municipio_origen") or "").strip())
+            sin_web.append({**row, "motivo": "solo redes, WhatsApp o directorio" if web else "sin web",
+                            "etiqueta": _etiqueta_cadena(n, nombre, cadenas),
+                            "ya_cliente": "Sí" if _es_cliente(nombre, clientes) else ""})
         else:
             kept.append(row)
     _emit_stats(metrics)
+    LOGGER.info("Sin web propia: %d apartados en la pestaña «Sin web»", len(sin_web))
 
     # ── A. Webs ──
     hosts: Dict[str, str] = {}
     for row in kept:
         web = _norm_web(row.get("web", ""))
-        if web and not is_social_url(web):
-            hosts.setdefault(_host(web), web)
-    web_cache = JsonCache(_CACHE_DIR / "webs.json", enabled=not args.refresh)
-    webs = await _fase_webs(hosts, web_cache)
-
-    # ── A2. Web de los que no tienen una legible ──
-    ig_creds = _dataforseo_creds()
-    max_usd = args.dataforseo_max_usd if args.dataforseo_max_usd is not None else default_max_usd()
-    if ig_budget is None and ig_creds:
-        ig_budget = DataForSeoBudget(max_usd)
-    ig_cache = SearchCache()
+        k = _clave_web(web)
+        if k not in hosts or len(web) < len(hosts[k]):  # la URL más corta: la portada mejor que una ficha
+            hosts[k] = web
+    web_cache = WebCache(_CACHE_DIR / "webs.db", enabled=not args.refresh)
+    webs = await _fase_webs(hosts, web_cache, args.concurrency)
     llm_cache = JsonCache(_CACHE_DIR / "llm.json", enabled=not args.refresh)
+    otro_local = _webs_de_otro_local(kept, webs)
 
-    web_de = await _recuperar_webs(kept, webs, web_cache, ig_creds, ig_budget, getattr(args, "buscar_web", None))
-
-    # ── B. Reglas + Instagram para negocios sin web ──
-
+    # ── B. Reglas ──
     items = []
     for i, row in enumerate(kept):
         nombre = row.get("nombre", "")
         municipio = (row.get("municipio_origen") or "").strip()
-        web, web_fuente = web_de.get(i, (_norm_web(row.get("web", "")), "maps"))
-        host = _host(web) if web and not is_social_url(web) else ""
-        entry = webs.get(host) if host else None
+        web = otro_local.get(i) or _norm_web(row.get("web", ""))
+        host = _clave_web(web)
+        entry = webs[host]
         sig = _signals_from(entry)
-        es_cliente = norm(nombre).replace(" ", "") in clientes or any(c and c in norm(nombre).replace(" ", "") for c in clientes)
-        motivo_cliente = "está en config/clientes_velfix.json" if es_cliente else ""
-        if not es_cliente and (entry or {}).get("tecnologia") == "Velfix":
-            es_cliente, motivo_cliente = True, "su web está hecha con Velfix (Meigasoft)"
+        motivo_cliente = "está en config/clientes_velfix.json" if _es_cliente(nombre, clientes) else ""
+        if not motivo_cliente and entry.get("tecnologia") == "Velfix":
+            motivo_cliente = "su web está hecha con Velfix (Meigasoft)"
         # Los clientes se clasifican igual que el resto; al final se marcan «Ya cliente» con 0 puntos.
         clas = classify(sig, nombre, marcas_cfg, n_tiendas_dataset=num_tiendas_for(nombre, brand_counts, municipio))
-        item = {"i": i, "row": row, "nombre": nombre, "municipio": municipio, "web": web, "web_fuente": web_fuente,
-                "host": host, "entry": entry, "sig": sig, "clas": clas, "cliente": motivo_cliente,
-                "instagram": (entry or {}).get("instagram", ""), "ig_fuente": "web" if (entry or {}).get("instagram") else "-",
-                "snippets": []}
-        item["sin_web"] = (not web or is_social_url(web)) and not es_cliente
-        items.append(item)
-
-    # Sin web propia (vacía o solo un enlace a Instagram/Facebook): fragmentos de Instagram.
-    # 5 búsquedas a la vez (de una en una eran ~11 s cada una). ponytail: el límite de gasto
-    # se comprueba antes de cada búsqueda, así que puede pasarse como mucho en 4 búsquedas (~$0,01).
-    sin_web = [it for it in items if it["sin_web"]]
-    if sin_web:
-        LOGGER.info("Instagram: %d negocios sin web", len(sin_web))
-        sem = asyncio.Semaphore(5)
-        hechos = 0
-
-        async def buscar(it: dict) -> None:
-            nonlocal hechos
-            async with sem:
-                url, fuente, snippets = await resolve_instagram_with_snippets(
-                    it["nombre"], it["municipio"], ig_creds,
-                    None if getattr(args, "ig_solo_cache", False) else ig_budget, ig_cache)
-            it.update(instagram=url, ig_fuente=fuente, snippets=snippets)
-            hechos += 1
-            if hechos % 50 == 0 or hechos == len(sin_web):
-                LOGGER.info("Instagram: %d/%d", hechos, len(sin_web))
-
-        await asyncio.gather(*(buscar(it) for it in sin_web))
+        items.append({"i": i, "row": row, "nombre": nombre, "municipio": municipio, "web": web,
+                      "web_fuente": "otro local" if i in otro_local else "maps",
+                      "host": host, "entry": entry, "sig": sig, "clas": clas, "cliente": motivo_cliente})
 
     # ── C. LLM para dudosos ──
     casos, by_id = [], {}
@@ -358,13 +381,9 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
         c = it["clas"]
         if c.tipo_negocio == "cliente_velfix" or c.confianza >= UMBRAL_LLM:
             continue
-        if it["sig"] is not None and it["sig"].ok:
-            texto, key = it["sig"].texto, f"web:{it['host']}"
-        elif it["snippets"]:
-            texto = f"Instagram: {it['instagram'] or 'no localizado'}\nResultados de Google sobre su Instagram:\n" + "\n".join(it["snippets"])
-            key = f"nw:{norm(it['nombre'])}|{norm(it['municipio'])}"
-        else:
+        if it["sig"] is None or not it["sig"].ok:
             continue  # sin datos: queda en revisión
+        texto, key = it["sig"].texto, f"web:{it['host']}"
         it["llm_key"] = key
         hit = llm_cache.get(key)
         if hit:
@@ -373,19 +392,23 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
             by_id[key] = str(len(by_id))
             casos.append({"id": by_id[key], "nombre": it["nombre"], "municipio": it["municipio"],
                           "categoria": it["row"].get("categoria", ""), "web": it["web"], "texto": texto})
-    if casos and not args.no_llm:
+    if casos and not args.llm:
+        LOGGER.info("LLM desactivado: %d webs dudosas quedan en revisión (relanza con --llm para clasificarlas)", len(casos))
+    elif casos:
         LOGGER.info("LLM: %d negocios dudosos a Claude Haiku en %d lotes", len(casos), -(-len(casos) // llm.BATCH))
-        res = await llm.classify_with_llm(casos)
-        if not res:
-            LOGGER.warning("LLM sin respuestas: ¿sesión de 'claude' caducada? Ejecuta 'claude auth login'. Los dudosos quedan en revisión.")
         id_to_key = {v: k for k, v in by_id.items()}
-        for cid, cl in res.items():
-            if cid in id_to_key:
-                llm_cache.put(id_to_key[cid], cl.to_dict())
-        llm_cache.save()
+
+        def guardar(lote: Dict[str, Clasificacion]) -> None:
+            for cid, cl in lote.items():
+                if cid in id_to_key:
+                    llm_cache.put(id_to_key[cid], cl.to_dict())
+            llm_cache.save()
+
+        if not await llm.classify_with_llm(casos, al_terminar_lote=guardar):
+            LOGGER.warning("LLM sin respuestas: ¿sesión de 'claude' caducada? Ejecuta 'claude auth login'. Los dudosos quedan en revisión.")
     for it in items:
         if "llm_key" in it and "llm" not in it:
-            hit = llm_cache.get(it["llm_key"]) if not args.no_llm else None
+            hit = llm_cache.data.get(it["llm_key"])
             if hit:
                 it["llm"] = Clasificacion(**hit)
         if it.get("llm"):
@@ -406,22 +429,14 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
         n_tip = sum(1 for m in marcas if norm(m) in tipicas)
         n_tiendas_web = sig.num_tiendas_web if sig else None
         n_tiendas_total = n_tiendas_web if n_tiendas_web else num_tiendas_for(nombre, brand_counts, municipio)
-        nombre_plano = norm(nombre).replace(" ", "")
-        en_lista = any(cd and cd in nombre_plano for cd in cadenas)
-        # Etiqueta especial: cadenas de 8+ tiendas (o de la lista) pueden ser objetivo
-        # aunque no sean P1 o salgan descartadas.
-        if n_tiendas_total >= CADENA_MIN:
-            etiqueta_especial = f"CADENA ({n_tiendas_total} tiendas)"
-        elif en_lista:
-            etiqueta_especial = "CADENA (config/cadenas.json)"
-        else:
-            etiqueta_especial = ""
+        etiqueta_especial = _etiqueta_cadena(n_tiendas_total, nombre, cadenas)
         evid_txt = "; ".join(c.evidencias)
         base = {k: v for k, v in row.items()}
         fila = {
             **base,
             "es_tienda": es_tienda, "tecnologia": tecnologia,
-            "web_analizada": it["web"] if it["web_fuente"] != "maps" else "", "web_fuente": it["web_fuente"] if it["web"] else "",
+            "cif_nif": entry.get("cif_nif", ""), "cif_tipo": entry.get("cif_tipo", ""), "cif_url": entry.get("cif_url", ""),
+            "web_analizada": it["web"] if it["web_fuente"] != "maps" else "", "web_fuente": it["web_fuente"],
             "tipo_negocio": c.tipo_negocio, "etiqueta": etiqueta_especial,
             "confianza": round(c.confianza, 2), "evidencias": evid_txt,
             "num_marcas": len(marcas) if sig else "", "marcas_detectadas": ", ".join(marcas[:40]),
@@ -452,12 +467,8 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
             n_tiendas = n_tiendas_web if n_tiendas_web else num_tiendas_for(nombre, brand_counts, municipio)
             if es_tienda == "Sí":
                 madurez = "ecommerce_funcional"
-            elif it["web"] and is_social_url(it["web"]):
-                madurez = "solo_redes_sociales"
-            elif it["web"]:
+            else:  # web sin venta online, o que no cargó
                 madurez = "solo_redes_sociales" if sig and sig.ok else "web_no_accesible"
-            else:
-                madurez = "sin_presencia"
             ctx = {
                 "lat": lat, "lon": lon,
                 "poblacion": (get_poblacion_municipio(municipio) if municipio else None) or 0,
@@ -478,10 +489,7 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
         if it["cliente"]:
             fila.update(prioridad="Ya cliente", puntuacion=0, revisar_manual="",
                         justificacion=f"Ya cliente ({it['cliente']}) — sin serlo sería {fila['prioridad_sin_cliente']}")
-        fila.update(
-            email=entry.get("email") or fictitious_email(nombre),
-            instagram=it["instagram"], instagram_fuente=it["ig_fuente"],
-        )
+        fila["email"] = entry.get("email") or fictitious_email(nombre)
         out.append(fila)
         metrics["analyzed"] += 1
         LOGGER.info("[analizado] %s | %s (%.2f, %s) → %s %s", nombre, c.tipo_negocio, c.confianza, c.fuente,
@@ -495,29 +503,33 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
         prios[str(f["prioridad"])] = prios.get(str(f["prioridad"]), 0) + 1
     LOGGER.info("ICP tipos: %s", json.dumps(tipos, ensure_ascii=False))
     LOGGER.info("ICP prioridades: %s", json.dumps(prios, ensure_ascii=False))
-    if ig_budget is not None:
-        LOGGER.info("DataForSEO: gastado $%.3f de $%.2f", ig_budget.spent, ig_budget.max_usd)
-        if ig_budget.pending:
-            LOGGER.warning("IGBUDGET spent=%.2f cap=%.2f pending=%d est=%.2f",
-                           ig_budget.spent, ig_budget.max_usd, ig_budget.pending, ig_budget.estimated_extra_usd)
-    return out
+    con_cif = sum(1 for e in webs.values() if e.get("cif_nif"))
+    legibles = sum(1 for e in webs.values() if e["signals"].get("ok"))
+    LOGGER.info("CIF/NIF: %d webs de %d legibles (%d visitadas)", con_cif, legibles, len(webs))
+    return out, sin_web
 
 
-def write_xlsx(path: str, rows: List[dict], analysis_rows: List[dict]) -> None:
-    wb = openpyxl.Workbook()
-    ws1 = wb.active
-    ws1.title = "Datos originales"
-    if rows:
-        headers = list(rows[0].keys())
-        ws1.append(headers)
-        for row in rows:
-            ws1.append([row.get(h, "") for h in headers])
-    ws2 = wb.create_sheet("Análisis")
-    if analysis_rows:
-        headers = [h for h in analysis_rows[0].keys() if h not in _ANALYSIS_DROP]
-        ws2.append(headers)
-        for row in analysis_rows:
-            ws2.append([row.get(h, "") for h in headers])
+def _celda(v):
+    """Excel no admite caracteres de control, y un texto que empieza por «=» sería una fórmula."""
+    if not isinstance(v, str):
+        return v
+    v = ILLEGAL_CHARACTERS_RE.sub("", v)
+    return f"'{v}" if v.startswith("=") else v
+
+
+def write_xlsx(path: str, rows: List[dict], analysis_rows: List[dict], sin_web: Optional[List[dict]] = None) -> None:
+    wb = openpyxl.Workbook(write_only=True)
+    for titulo, filas, quitar in (("Datos originales", rows, set()), ("Análisis", analysis_rows, _ANALYSIS_DROP),
+                                  ("Sin web", sin_web, _ANALYSIS_DROP)):
+        if filas is None:
+            continue
+        ws = wb.create_sheet(titulo)
+        if filas:
+            headers = [h for h in filas[0] if h not in quitar]
+            ws.append(headers)
+            for row in filas:
+                ws.append([_celda(row.get(h, "")) for h in headers])
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)
 
 
@@ -525,9 +537,18 @@ async def _run(args: argparse.Namespace) -> None:
     start = time.perf_counter()
     rows = _dedup_rows(_read_csv(args.csv_path))
     LOGGER.info("Registros en CSV: %d", len(rows))
-    analysis_rows = await analyze(rows, args)
-    xlsx = args.xlsx_path or str(Path(args.csv_path).with_suffix(".xlsx"))
-    write_xlsx(xlsx, rows, analysis_rows)
+    todas = rows
+    if args.comunidad:
+        pedidas = {norm(c) for c in args.comunidad}
+        rows = [r for r in todas if norm(r.get("comunidad", "")) in pedidas]
+        LOGGER.info("Comunidad %s: %d registros", ", ".join(args.comunidad), len(rows))
+        if not rows:
+            raise SystemExit("Ningún registro de esa comunidad en el CSV")
+    analysis_rows, sin_web = await analyze(rows, args, todas)
+    # No es <csv>.xlsx: junto a todas.csv ya hay un todas.xlsx que es la entrega nacional.
+    csv_path = Path(args.csv_path)
+    xlsx = args.xlsx_path or str(csv_path.with_name(csv_path.stem + "_analisis.xlsx"))
+    write_xlsx(xlsx, rows, analysis_rows, sin_web)
     LOGGER.info("XLSX guardado: %s", xlsx)
     LOGGER.info("── Resumen análisis ── total=%d analizados=%d elapsed_s=%.1f",
                 len(rows), len(analysis_rows), time.perf_counter() - start)
@@ -535,14 +556,18 @@ async def _run(args: argparse.Namespace) -> None:
 
 def _emit_stats(metrics: dict) -> None:
     LOGGER.info(
-        "ASTATS filtered=%d analyzed=%d stores=%d errors=%d",
-        metrics["filtered"], metrics["analyzed"], metrics["stores"], metrics["errors"],
+        "ASTATS filtered=%d analyzed=%d stores=%d errors=%d noweb=%d",
+        metrics["filtered"], metrics["analyzed"], metrics["stores"], metrics["errors"], metrics["noweb"],
     )
 
 
 def main() -> None:
     setup_logging()
-    asyncio.run(_run(build_parser().parse_args()))
+    try:
+        asyncio.run(_run(build_parser().parse_args()))
+    except SinConexion as exc:
+        LOGGER.error("%s", exc)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

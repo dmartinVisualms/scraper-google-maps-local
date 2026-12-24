@@ -7,8 +7,10 @@ Un *fetcher* es una función async `fetch(url) -> (url_final, html | None)`.
 """
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
+import socket
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, Optional, Tuple
 
@@ -22,10 +24,18 @@ USER_AGENT = (
 )
 
 
-def make_live_fetcher(session, timeout_s: int = 15) -> Fetcher:
+MAX_HTML = 2_000_000  # caracteres; más allá no hay señales y las expresiones regulares se atascan
+
+
+def make_live_fetcher(session, timeout_s: int = 15, errores: Optional[Dict[str, str]] = None) -> Fetcher:
+    """`errores`: si se pasa, anota {url: motivo} ('dns', '404', 'TimeoutError'…) de cada fallo."""
     import aiohttp
 
-    async def fetch(url: str) -> FetchResult:
+    def anota(url: str, motivo: str) -> None:
+        if errores is not None:
+            errores[url] = motivo
+
+    async def fetch(url: str, reintento: bool = False) -> FetchResult:
         try:
             async with session.get(
                 url, ssl=False, allow_redirects=True,
@@ -34,9 +44,16 @@ def make_live_fetcher(session, timeout_s: int = 15) -> Fetcher:
                 final = str(resp.url)
                 ctype = resp.headers.get("content-type", "")
                 if resp.status >= 400 or not ("html" in ctype or "json" in ctype):
+                    anota(url, str(resp.status) if resp.status >= 400 else f"tipo {ctype[:40]}")
                     return final, None
-                return final, await resp.text(errors="replace")
-        except Exception:  # noqa: BLE001 — una web caída no debe parar el análisis
+                texto = await resp.text(errors="replace")
+                return final, texto if "json" in ctype else texto[:MAX_HTML]
+        except Exception as exc:  # noqa: BLE001 — una web caída no debe parar el análisis
+            dns = isinstance(getattr(exc, "os_error", None), socket.gaierror)
+            if dns and not reintento:  # con muchas consultas a la vez el DNS falla a ratos
+                await asyncio.sleep(1)
+                return await fetch(url, True)
+            anota(url, "dns" if dns else type(exc).__name__)
             return url, None
 
     return fetch

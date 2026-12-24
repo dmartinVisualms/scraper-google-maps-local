@@ -91,3 +91,17 @@ def test_detect_velfix_vweb_config():
     is_store, platform = detect_platform(VELFIX_VWEB_HTML)
     assert is_store is True
     assert platform == "Velfix"
+
+
+def test_image_no_es_magento():
+    assert detect_platform('<link rel="icon" type="image/png" href="/image/logo.png">') == (False, None)
+    assert detect_platform('<script src="/static/mage/cookies.js"></script>') == (True, "Magento")
+
+
+def test_webs_que_no_son_propias():
+    from src.analyzer.fingerprint import is_shared_host, is_social_url
+    for u in ("https://m.facebook.com/x", "instagram.com/x", "https://wa.me/34", "https://linktr.ee/x", "https://www.google.com/maps"):
+        assert is_social_url(u), u
+    for u in ("https://mitienda.com/?utm_source=facebook.com", "https://tribaktex.com", "https://sites.google.com/view/x"):
+        assert not is_social_url(u), u
+    assert is_shared_host("https://sites.google.com/view/x") and is_shared_host("http://bit.ly/x")

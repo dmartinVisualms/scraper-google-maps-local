@@ -110,7 +110,7 @@ def visible_text(html: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _links(html: str, base: str) -> List[Tuple[str, str, str]]:
+def enlaces(html: str, base: str) -> List[Tuple[str, str, str]]:
     """(url_absoluta, ruta, texto_del_enlace) de los enlaces internos."""
     host = urlparse(base).netloc.replace("www.", "")
     out, seen = [], set()
@@ -165,7 +165,7 @@ async def extract_signals(web: str, fetch: Fetcher) -> Tuple[Signals, Optional[s
     sig.ok = True
     m = _TITLE_RE.search(html)
     sig.title = visible_text(m.group(1))[:120] if m else ""
-    links = _links(html, final)
+    links = enlaces(html, final)
 
     brands = _brands_from_links(links)
     for a, b in _JSONLD_BRAND_RE.findall(html):
@@ -175,7 +175,7 @@ async def extract_signals(web: str, fetch: Fetcher) -> Tuple[Signals, Optional[s
     if list_url:
         _, list_html = await fetch(list_url)
         if list_html:
-            brands |= _brands_from_links(_links(list_html, list_url))
+            brands |= _brands_from_links(enlaces(list_html, list_url))
             sig.marcas_url = list_url
 
     if "cdn.shopify.com" in html:
