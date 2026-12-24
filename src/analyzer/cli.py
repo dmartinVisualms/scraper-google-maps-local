@@ -32,7 +32,7 @@ from src.analyzer.email_extract import extract_email_from_html, fictitious_email
 from src.analyzer.fingerprint import detect_platform, is_shared_host, is_social_url
 from src.analyzer.icp import llm
 from src.analyzer.icp.fiscal import VACIO as SIN_CIF, extraer_cif
-from src.analyzer.icp.fetch import USER_AGENT, make_live_fetcher
+from src.analyzer.icp.fetch import USER_AGENT, en_shopify, fetcher_con_freno, make_live_fetcher
 from src.analyzer.icp.rules import UMBRAL_LLM, Clasificacion, classify, load_marcas_config, norm
 from src.analyzer.icp.signals import PROVINCIAS, Signals, extract_signals
 from src.analyzer.icp.web_finder import browser_fetcher
@@ -163,7 +163,8 @@ class WebCache:
 
 
 # Fallos que un navegador no arregla: el dominio no existe, rechaza la conexión o no hay página.
-_SIN_REMEDIO = {"dns", "404", "410", "ClientConnectorError"}
+# Las de 429 no se fuerzan con el navegador: se repiten al relanzar el análisis.
+_SIN_REMEDIO = {"dns", "404", "410", "429", "ClientConnectorError"}
 MAX_FALLOS_SEGUIDOS = 100
 
 
@@ -171,7 +172,13 @@ class SinConexion(RuntimeError):
     pass
 
 
-async def _analizar_web(web: str, fetch) -> dict:
+async def _analizar_web(web: str, fetch_base, errores: Dict[str, str]) -> dict:
+    pedidas: List[str] = []
+
+    async def fetch(url: str):
+        pedidas.append(url)
+        return await fetch_base(url)
+
     sig, html = await extract_signals(web, fetch)
     if html and is_social_url(sig.final_url):  # el dominio solo redirige a su Instagram, WhatsApp…
         sig, html = Signals(web=web, final_url=sig.final_url), None
@@ -182,6 +189,8 @@ async def _analizar_web(web: str, fetch) -> dict:
         "tecnologia": (platform or "-") if html else "-",
         "email": extract_email_from_html(html),
         **(await extraer_cif(html, sig.final_url, fetch)),
+        # Un 429 en cualquiera de sus páginas deja los datos a medias: hay que repetirla.
+        "error": "429" if any(errores.get(u) == "429" for u in pedidas) else "" if html else errores.get(web, ""),
     }
 
 
@@ -194,7 +203,7 @@ async def _fase_webs(hosts: Dict[str, str], cache: WebCache, concurrency: int = 
     out: Dict[str, dict] = {}
     for h in hosts:
         hit = cache.get(h)
-        if hit is not None:
+        if hit is not None and (hit.get("error") != "429" or hit.get("navegador")):
             out[h] = hit
     pending = {h: w for h, w in hosts.items() if h not in out}
     LOGGER.info("Webs: %d distintas (%d en caché, %d por descargar)", len(hosts), len(out), len(pending))
@@ -209,18 +218,17 @@ async def _fase_webs(hosts: Dict[str, str], cache: WebCache, concurrency: int = 
             nonlocal done
             for host, web in cola:
                 try:
-                    entry = await _analizar_web(web, fetch)
+                    entry = await _analizar_web(web, fetch, errores)
                 except Exception as exc:  # noqa: BLE001 — una web rara no debe parar el resto
                     LOGGER.warning("Error analizando %s: %s", web, exc)
                     entry = {"signals": Signals(web=web).to_dict(), "es_tienda": "-", "tecnologia": "-",
-                             "email": None, **SIN_CIF}
-                entry.update(ts=int(time.time()), navegador=etiqueta == "navegador",
-                             error="" if entry["signals"]["ok"] else errores.get(web, ""))
+                             "email": None, **SIN_CIF, "error": "excepción"}
+                entry.update(ts=int(time.time()), navegador=etiqueta == "navegador")
                 out[host] = entry
                 cache.put(host, entry)
                 if entry["signals"]["ok"]:
                     racha.clear()
-                else:
+                elif entry["error"] != "429":
                     racha.append(host)
                     if len(racha) >= MAX_FALLOS_SEGUIDOS:
                         for h in racha:
@@ -246,7 +254,23 @@ async def _fase_webs(hosts: Dict[str, str], cache: WebCache, concurrency: int = 
     if pending:
         conn = aiohttp.TCPConnector(limit=concurrency * 2, ttl_dns_cache=300)
         async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT}, connector=conn) as session:
-            await pasada(pending, make_live_fetcher(session, errores=errores), concurrency, "http")
+            normal = make_live_fetcher(session, errores=errores)
+            lento = fetcher_con_freno(normal, errores)
+            shopify = await en_shopify(pending.values())
+            despacio = {h: w for h, w in pending.items() if w in shopify}
+            LOGGER.info("Webs en Shopify: %d, se visitan despacio por su límite de peticiones", len(despacio))
+            carriles = [asyncio.create_task(c) for c in (
+                pasada({h: w for h, w in pending.items() if h not in despacio}, normal, concurrency, "http"),
+                pasada(despacio, lento, 6, "Shopify"))]
+            try:
+                await asyncio.gather(*carriles)
+                # Las que no se reconocieron por su dirección y chocaron con un límite.
+                await pasada({h: w for h, w in pending.items() if out[h].get("error") == "429" and h not in despacio},
+                             lento, 6, "límite 429")
+            finally:
+                for c in carriles:
+                    c.cancel()
+                await asyncio.gather(*carriles, return_exceptions=True)
     fallidas = {h: hosts[h] for h in hosts
                 if not out[h]["signals"].get("ok") and not out[h].get("navegador")
                 and out[h].get("error") not in _SIN_REMEDIO and not is_social_url(out[h]["signals"].get("final_url", ""))}

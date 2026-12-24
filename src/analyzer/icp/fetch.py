@@ -10,9 +10,15 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import logging
 import socket
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Awaitable, Callable, Dict, Optional, Tuple
+from typing import Awaitable, Callable, Dict, Iterable, Optional, Set, Tuple
+from urllib.parse import urlparse
+
+LOGGER = logging.getLogger(__name__)
 
 FetchResult = Tuple[str, Optional[str]]
 Fetcher = Callable[[str], Awaitable[FetchResult]]
@@ -57,6 +63,63 @@ def make_live_fetcher(session, timeout_s: int = 15, errores: Optional[Dict[str, 
             return url, None
 
     return fetch
+
+
+RED_SHOPIFY = "23.227.38."
+
+
+async def en_shopify(urls: Iterable[str]) -> Set[str]:
+    """URLs cuyo dominio apunta a los servidores de Shopify. Todas sus tiendas comparten un
+    límite de peticiones por IP: hay que visitarlas despacio o responden 429."""
+    loop = asyncio.get_running_loop()
+
+    def ip(url: str) -> str:
+        try:
+            return socket.gethostbyname(urlparse(url).hostname or "")
+        except (OSError, UnicodeError, ValueError):
+            return ""
+
+    urls = list(urls)
+    with ThreadPoolExecutor(64) as pool:
+        ips = await asyncio.gather(*(loop.run_in_executor(pool, ip, u) for u in urls))
+    return {u for u, i in zip(urls, ips) if i.startswith(RED_SHOPIFY)}
+
+
+def fetcher_con_freno(fetch: Fetcher, errores: Dict[str, str], intervalo: float = 1.0,
+                      pausa: float = 60.0, intentos: int = 6, max_pausas: int = 8) -> Fetcher:
+    """Una petición cada `intervalo` s entre todas las tareas. Ante un 429 para todas durante
+    `pausa` s (el doble si se repite), va más despacio y repite la petición.
+    Tras `max_pausas` pausas seguidas sin éxito deja de insistir (todo queda como 429)."""
+    turno = asyncio.Lock()
+    estado = {"siguiente": 0.0, "intervalo": intervalo, "pausa": pausa, "bloqueado_hasta": 0.0, "pausas": 0}
+
+    async def lento(url: str) -> FetchResult:
+        res: FetchResult = (url, None)
+        for _ in range(intentos):
+            if estado["pausas"] >= max_pausas:
+                errores[url] = "429"
+                return url, None
+            async with turno:
+                espera = max(estado["siguiente"], estado["bloqueado_hasta"]) - time.monotonic()
+                if espera > 0:
+                    await asyncio.sleep(espera)
+                estado["siguiente"] = time.monotonic() + estado["intervalo"]
+            salida = time.monotonic()
+            errores.pop(url, None)
+            res = await fetch(url)
+            if errores.get(url) != "429":
+                if res[1] is not None:
+                    estado.update(pausa=pausa, pausas=0)
+                return res
+            if salida >= estado["bloqueado_hasta"]:  # solo el primero de una tanda alarga la pausa
+                estado["bloqueado_hasta"] = time.monotonic() + estado["pausa"]
+                LOGGER.info("Demasiadas peticiones (429): pausa de %.0f s", estado["pausa"])
+                estado["pausas"] += 1
+                estado["pausa"] = min(estado["pausa"] * 2, 600)
+                estado["intervalo"] = min(estado["intervalo"] * 1.25, 5)
+        return res
+
+    return lento
 
 
 class Recorder:
