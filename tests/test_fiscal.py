@@ -48,3 +48,8 @@ def test_como_mucho_tres_paginas():
     pedidas = []
     r = asyncio.run(extraer_cif(portada, "https://t.test/", _fetch({}, pedidas)))
     assert r["cif_nif"] == "" and len(pedidas) == 3
+
+
+def test_cif_del_proveedor_de_la_web_no_cuenta():
+    from src.analyzer.icp.fiscal import buscar_ids
+    assert buscar_ids("CIF: B10448579") == []

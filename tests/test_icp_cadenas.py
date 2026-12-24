@@ -7,7 +7,7 @@ from src.analyzer.cli import analyze
 
 def _args():
     return argparse.Namespace(brands_path="config/excluded_brands.json", refresh=False,
-                              llm=False, concurrency=4, sin_shopify=False)
+                              llm=False, concurrency=4, sin_shopify=False, archivo=False)
 
 
 def test_etiqueta_cadena_por_recuento_y_por_lista():
@@ -44,7 +44,7 @@ def _entrada(web, **signals):
 def _analiza(monkeypatch, rows, webs):
     from src.analyzer import cli
 
-    async def falsa(hosts, cache, concurrency, sin_shopify):
+    async def falsa(hosts, cache, concurrency, sin_shopify, archivo):
         falsa.hosts = hosts
         return {h: webs[h] for h in hosts}
 
@@ -106,3 +106,16 @@ def test_sin_shopify_deja_esas_webs_pendientes_sin_cachear(monkeypatch, tmp_path
     cache = cli.WebCache(tmp_path / "w.db")
     out = asyncio.run(cli._fase_webs({"a.test": "https://a.test"}, cache, sin_shopify=True))
     assert out["a.test"]["error"] == "pendiente" and cache.get("a.test") is None
+
+
+def test_shopify_leida_a_medias_queda_pendiente(monkeypatch, tmp_path):
+    from src.analyzer import cli
+    from src.analyzer.icp.signals import Signals
+
+    async def todas(urls):
+        return set(urls)
+    monkeypatch.setattr(cli, "en_shopify", todas)
+    cache = cli.WebCache(tmp_path / "webs.db")
+    cache.put("a.test", {"signals": Signals(web="https://a.test", ok=True).to_dict(), "error": "429"})
+    out = asyncio.run(cli._fase_webs({"a.test": "https://a.test"}, cache, sin_shopify=True))
+    assert out["a.test"]["error"] == "pendiente" and not out["a.test"]["signals"]["ok"]

@@ -58,3 +58,14 @@ def test_deja_de_insistir_tras_varias_pausas():
 
     assert _pide(fetch, errores, intentos=50, max_pausas=2)[1] is None
     assert len(n) == 2
+
+
+def test_control_antirrobots_cuenta_como_limite():
+    errores = {}
+
+    async def fetch(url):
+        errores[url] = "403"
+        return url, None
+
+    assert _pide(fetch, errores, intentos=2)[1] is None
+    assert errores == {"https://t.test": "429"}  # así no se reintenta con navegador

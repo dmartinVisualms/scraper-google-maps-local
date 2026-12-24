@@ -1,4 +1,4 @@
-# Google Maps Scraper `v0.9.10.13` · Versión Especial ICP Multimarca
+# Google Maps Scraper `v0.9.10.14` · Versión Especial ICP Multimarca
 
 > **Versión Especial ICP Multimarca.** El analizador clasifica cada negocio (multimarca, marca propia, marca propia con franquicias, franquiciado monomarca, no moda, dudoso) antes de puntuar, y solo puntúa los multimarca. Señales: marcas del catálogo de su web, página de tiendas (locales reales por código postal), textos de franquicia o colección propia y sector. Los negocios sin web propia no se analizan: van a la pestaña «Sin web». Con `--llm`, los dudosos pasan por Claude Haiku 5.5 con `claude -p` y el login del plan Team; sin él quedan en revisión. Configuración: `config/icp_marcas.json`, `config/scoring_weights.json`, `config/clientes_velfix.json`; el Avatar 4 está en `config/scoring_avatars_franquicias.json`. Plan: `abm-tiendas/plan-analizador-icp.md`.
 
@@ -132,7 +132,7 @@ python -m src.analyzer.cli --csv-path todas.csv --comunidad "La Rioja" --llm --x
 5. **Calcula el scoring** — puntúa 0–100 los multimarca y los agrupa en tramos P1–P4 (ver más abajo)
 6. **Genera XLSX** con las pestañas `Datos originales`, `Análisis` y `Sin web`
 
-El avance se guarda en `cache/icp/webs.db`: si se interrumpe, al relanzar el mismo comando sigue donde estaba. `--refresh` vuelve a visitar todo. `--sin-shopify` deja las webs de Shopify para otra ejecución. La columna `web_error` dice por qué no se pudo leer una web (`dns`, `403`, `429`, `pendiente`…).
+El avance se guarda en `cache/icp/webs.db`: si se interrumpe, al relanzar el mismo comando sigue donde estaba. `--refresh` vuelve a visitar todo. `--sin-shopify` deja las webs de Shopify para otra ejecución. `--archivo` las lee de [Common Crawl](https://commoncrawl.org), una copia pública y gratuita de la web, sin visitar Shopify: encuentra unas dos de cada tres; el resto queda `pendiente`. La primera vez descarga ~450 MB de índices en `cache/icp/commoncrawl/`. La columna `web_fuente` indica la fecha de la copia. La columna `web_error` dice por qué no se pudo leer una web (`dns`, `403`, `429`, `pendiente`…).
 
 ### CIF/NIF
 

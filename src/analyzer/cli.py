@@ -31,6 +31,7 @@ from src.analyzer.brand_filter import is_excluded, load_brands
 from src.analyzer.email_extract import extract_email_from_html, fictitious_email
 from src.analyzer.fingerprint import detect_platform, is_shared_host, is_social_url
 from src.analyzer.icp import llm
+from src.analyzer.icp.archivo import Archivo, ArchivoBloqueado
 from src.analyzer.icp.fiscal import VACIO as SIN_CIF, extraer_cif
 from src.analyzer.icp.fetch import USER_AGENT, en_shopify, fetcher_con_freno, make_live_fetcher
 from src.analyzer.icp.rules import UMBRAL_LLM, Clasificacion, classify, load_marcas_config, norm
@@ -75,6 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--refresh", action="store_true", help="Ignorar la caché de webs y del LLM")
     parser.add_argument("--sin-shopify", action="store_true",
                         help="Dejar para otra ejecución las webs de Shopify (van muy despacio por su límite)")
+    parser.add_argument("--archivo", action="store_true",
+                        help="Leer las webs de Shopify de Common Crawl (copia pública) en vez de visitarlas")
     parser.add_argument("--llm", action="store_true",
                         help="Pasar los dudosos por Claude Haiku; sin esto quedan en revisión")
     return parser
@@ -197,7 +200,8 @@ async def _analizar_web(web: str, fetch_base, errores: Dict[str, str]) -> dict:
 
 
 async def _fase_webs(hosts: Dict[str, str], cache: WebCache, concurrency: int = 40,
-                     navegador: bool = True, sin_shopify: bool = False) -> Dict[str, dict]:
+                     navegador: bool = True, sin_shopify: bool = False,
+                     archivo: bool = False) -> Dict[str, dict]:
     """Para cada web: señales, plataforma, email y CIF. Las que fallan con aiohttp
     (403, tiempo agotado…) se reintentan una vez con Chromium."""
     import aiohttp
@@ -210,6 +214,38 @@ async def _fase_webs(hosts: Dict[str, str], cache: WebCache, concurrency: int = 
     pending = {h: w for h, w in hosts.items() if h not in out}
     LOGGER.info("Webs: %d distintas (%d en caché, %d por descargar)", len(hosts), len(out), len(pending))
     errores: Dict[str, str] = {}
+
+    async def pasada_archivo(todo: Dict[str, str], session) -> None:
+        """Shopify desde Common Crawl. Lo que no esté archivado queda «pendiente»."""
+        if not todo:
+            return
+        lector = Archivo(session, _CACHE_DIR / "commoncrawl")
+        n, t0 = 0, time.perf_counter()
+        try:
+            await lector.abrir()
+            for i, (host, web) in enumerate(todo.items(), 1):
+                try:
+                    fetch, fecha = await lector.fetcher(web)
+                    if fecha:
+                        entry = await _analizar_web(web, fetch, {})
+                        if entry["signals"]["ok"]:
+                            entry.update(ts=int(time.time()), navegador=False, archivo=fecha, tecnologia="Shopify", es_tienda="Sí")
+                            out[host] = entry
+                            cache.put(host, entry)
+                            n += 1
+                except ArchivoBloqueado:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — una copia rara no debe parar el resto
+                    LOGGER.warning("Archivo: error con %s: %s", web, exc)
+                if i % 25 == 0 or i == len(todo):
+                    cache.save()
+                    resto = (time.perf_counter() - t0) / i * (len(todo) - i)
+                    LOGGER.info("Webs analizadas (archivo): %d/%d · %d encontradas · quedan ~%d min",
+                                i, len(todo), n, round(resto / 60))
+        except (ArchivoBloqueado, RuntimeError) as exc:
+            LOGGER.warning("%s", exc)
+        finally:
+            cache.save()
 
     async def pasada(todo: Dict[str, str], fetch, n: int, etiqueta: str) -> None:
         done, t0 = 0, time.perf_counter()
@@ -261,21 +297,24 @@ async def _fase_webs(hosts: Dict[str, str], cache: WebCache, concurrency: int = 
             shopify = await en_shopify(pending.values())
             despacio = {h: w for h, w in pending.items()
                         if w in shopify or (cache.get(h) or {}).get("error") == "429"}
-            LOGGER.info("Webs en Shopify: %d, %s", len(despacio), "quedan para otra ejecución" if sin_shopify
-                        else "se visitan despacio por su límite de peticiones")
-            if sin_shopify:  # sin guardar en la caché: la próxima ejecución las visita
+            LOGGER.info("Webs en Shopify: %d, %s", len(despacio), "se leen de Common Crawl" if archivo else
+                        "quedan para otra ejecución" if sin_shopify else "se visitan despacio por su límite de peticiones")
+            al_archivo: Dict[str, str] = {}
+            if sin_shopify or archivo:  # sin guardar en la caché: otra ejecución las repite. Las leídas a medias (429) tampoco valen
                 for h, w in despacio.items():
+                    al_archivo[h] = w
                     out[h] = {"signals": Signals(web=w).to_dict(), "es_tienda": "-", "tecnologia": "Shopify",
                               "email": None, **SIN_CIF, "error": "pendiente", "navegador": False}
                 pending = {h: w for h, w in pending.items() if h not in despacio}
                 despacio = {}
             carriles = [asyncio.create_task(c) for c in (
                 pasada({h: w for h, w in pending.items() if h not in despacio}, normal, concurrency, "http"),
-                pasada(despacio, lento, 6, "Shopify"))]
+                pasada(despacio, lento, 6, "Shopify"),
+                pasada_archivo(al_archivo if archivo else {}, session))]
             try:
                 await asyncio.gather(*carriles)
                 # Las que no se reconocieron por su dirección y chocaron con un límite.
-                if not sin_shopify:
+                if not (sin_shopify or archivo):
                     await pasada({h: w for h, w in pending.items() if out[h].get("error") == "429" and h not in despacio},
                                  lento, 6, "límite 429")
             finally:
@@ -388,7 +427,8 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
         if k not in hosts or len(web) < len(hosts[k]):  # la URL más corta: la portada mejor que una ficha
             hosts[k] = web
     web_cache = WebCache(_CACHE_DIR / "webs.db", enabled=not args.refresh)
-    webs = await _fase_webs(hosts, web_cache, args.concurrency, sin_shopify=args.sin_shopify)
+    webs = await _fase_webs(hosts, web_cache, args.concurrency, sin_shopify=args.sin_shopify,
+                            archivo=args.archivo)
     llm_cache = JsonCache(_CACHE_DIR / "llm.json", enabled=not args.refresh)
     otro_local = _webs_de_otro_local(kept, webs)
 
@@ -472,7 +512,7 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
             "es_tienda": es_tienda, "tecnologia": tecnologia,
             "cif_nif": entry.get("cif_nif", ""), "cif_tipo": entry.get("cif_tipo", ""), "cif_url": entry.get("cif_url", ""),
             "web_error": entry.get("error", ""),
-            "web_analizada": it["web"] if it["web_fuente"] != "maps" else "", "web_fuente": it["web_fuente"],
+            "web_analizada": it["web"] if it["web_fuente"] != "maps" else "", "web_fuente": f"copia archivada {entry['archivo']}" if entry.get("archivo") else it["web_fuente"],
             "tipo_negocio": c.tipo_negocio, "etiqueta": etiqueta_especial,
             "confianza": round(c.confianza, 2), "evidencias": evid_txt,
             "num_marcas": len(marcas) if sig else "", "marcas_detectadas": ", ".join(marcas[:40]),

@@ -107,6 +107,8 @@ def fetcher_con_freno(fetch: Fetcher, errores: Dict[str, str], intervalo: float 
             salida = time.monotonic()
             errores.pop(url, None)
             res = await fetch(url)
+            if errores.get(url) == "403":  # Shopify pasa del 429 a un control antirrobots: no se fuerza
+                errores[url] = "429"
             if errores.get(url) != "429":
                 if res[1] is not None:
                     estado.update(pausa=pausa, pausas=0)

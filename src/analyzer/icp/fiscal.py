@@ -31,8 +31,11 @@ _NIF_RE = re.compile(
     r"(?<![A-Z0-9])(?:ES[\s\-]?)?(?:([XYZ])[\s.\-]?(\d{7})|(\d{1,2}[\s.]?\d{3}[\s.]?\d{3}))[\s.\-]{0,3}([A-HJ-NP-TV-Z])(?![A-Z0-9])", re.I)
 _ETIQUETA_RE = re.compile(r"\b(?:C\.?\s?I\.?\s?F|N\.?\s?I\.?\s?F|D\.?\s?N\.?\s?I|N\.?\s?I\.?\s?E|VAT|identificaci[oó]n fiscal|identificaci[oó] fiscal)\b", re.I)
 _JSONLD_RE = re.compile(r'"(?:vatID|taxID)"\s*:\s*"([^"]{8,20})"')
-# Organismos que las políticas de privacidad citan y no son el titular.
-_AJENOS = {"Q2813014D"}  # Agencia Española de Protección de Datos
+# Números que aparecen en muchas webs y no son del titular.
+_AJENOS = {
+    "Q2813014D",  # Agencia Española de Protección de Datos
+    "B10448579",  # Portal de tu Ciudad: hace las webs de varias tiendas
+}
 
 
 def cif_valido(letra: str, digitos: str, control: str) -> bool:
