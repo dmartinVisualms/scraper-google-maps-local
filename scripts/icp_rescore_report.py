@@ -110,7 +110,7 @@ def _md_cell(s) -> str:
 
 async def main() -> None:
     args = argparse.Namespace(brands_path=str(ROOT / "config" / "excluded_brands.json"),
-                              refresh=False, llm=True, concurrency=40)
+                              refresh=False, llm=True, concurrency=40, sin_shopify=False)
     ICP_OUT.mkdir(exist_ok=True)
 
     resumen, salen, nuevos_p1, cadenas = [], [], [], []

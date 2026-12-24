@@ -7,7 +7,7 @@ from src.analyzer.cli import analyze
 
 def _args():
     return argparse.Namespace(brands_path="config/excluded_brands.json", refresh=False,
-                              llm=False, concurrency=4)
+                              llm=False, concurrency=4, sin_shopify=False)
 
 
 def test_etiqueta_cadena_por_recuento_y_por_lista():
@@ -44,7 +44,7 @@ def _entrada(web, **signals):
 def _analiza(monkeypatch, rows, webs):
     from src.analyzer import cli
 
-    async def falsa(hosts, cache, concurrency):
+    async def falsa(hosts, cache, concurrency, sin_shopify):
         falsa.hosts = hosts
         return {h: webs[h] for h in hosts}
 
@@ -94,3 +94,15 @@ def test_haiku_solo_con_llm_y_guarda_cada_lote(monkeypatch, tmp_path):
     analisis, _ = asyncio.run(analyze(rows, args))
     assert sorted(llamadas) == [2, 10] and {r["tipo_negocio"] for r in analisis} == {"multimarca"}
     assert len(cli.JsonCache(tmp_path / "llm.json").data) == 12
+
+
+def test_sin_shopify_deja_esas_webs_pendientes_sin_cachear(monkeypatch, tmp_path):
+    from src.analyzer import cli
+
+    async def todas(urls):
+        return set(urls)
+
+    monkeypatch.setattr(cli, "en_shopify", todas)
+    cache = cli.WebCache(tmp_path / "w.db")
+    out = asyncio.run(cli._fase_webs({"a.test": "https://a.test"}, cache, sin_shopify=True))
+    assert out["a.test"]["error"] == "pendiente" and cache.get("a.test") is None

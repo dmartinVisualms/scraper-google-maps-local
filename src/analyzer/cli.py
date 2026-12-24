@@ -73,6 +73,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--concurrency", type=int, default=40, help="Webs a la vez")
     parser.add_argument("--brands-path", default="config/excluded_brands.json")
     parser.add_argument("--refresh", action="store_true", help="Ignorar la caché de webs y del LLM")
+    parser.add_argument("--sin-shopify", action="store_true",
+                        help="Dejar para otra ejecución las webs de Shopify (van muy despacio por su límite)")
     parser.add_argument("--llm", action="store_true",
                         help="Pasar los dudosos por Claude Haiku; sin esto quedan en revisión")
     return parser
@@ -164,7 +166,7 @@ class WebCache:
 
 # Fallos que un navegador no arregla: el dominio no existe, rechaza la conexión o no hay página.
 # Las de 429 no se fuerzan con el navegador: se repiten al relanzar el análisis.
-_SIN_REMEDIO = {"dns", "404", "410", "429", "ClientConnectorError"}
+_SIN_REMEDIO = {"dns", "404", "410", "429", "pendiente", "ClientConnectorError"}
 MAX_FALLOS_SEGUIDOS = 100
 
 
@@ -195,7 +197,7 @@ async def _analizar_web(web: str, fetch_base, errores: Dict[str, str]) -> dict:
 
 
 async def _fase_webs(hosts: Dict[str, str], cache: WebCache, concurrency: int = 40,
-                     navegador: bool = True) -> Dict[str, dict]:
+                     navegador: bool = True, sin_shopify: bool = False) -> Dict[str, dict]:
     """Para cada web: señales, plataforma, email y CIF. Las que fallan con aiohttp
     (403, tiempo agotado…) se reintentan una vez con Chromium."""
     import aiohttp
@@ -257,16 +259,25 @@ async def _fase_webs(hosts: Dict[str, str], cache: WebCache, concurrency: int = 
             normal = make_live_fetcher(session, errores=errores)
             lento = fetcher_con_freno(normal, errores)
             shopify = await en_shopify(pending.values())
-            despacio = {h: w for h, w in pending.items() if w in shopify}
-            LOGGER.info("Webs en Shopify: %d, se visitan despacio por su límite de peticiones", len(despacio))
+            despacio = {h: w for h, w in pending.items()
+                        if w in shopify or (cache.get(h) or {}).get("error") == "429"}
+            LOGGER.info("Webs en Shopify: %d, %s", len(despacio), "quedan para otra ejecución" if sin_shopify
+                        else "se visitan despacio por su límite de peticiones")
+            if sin_shopify:  # sin guardar en la caché: la próxima ejecución las visita
+                for h, w in despacio.items():
+                    out[h] = {"signals": Signals(web=w).to_dict(), "es_tienda": "-", "tecnologia": "Shopify",
+                              "email": None, **SIN_CIF, "error": "pendiente", "navegador": False}
+                pending = {h: w for h, w in pending.items() if h not in despacio}
+                despacio = {}
             carriles = [asyncio.create_task(c) for c in (
                 pasada({h: w for h, w in pending.items() if h not in despacio}, normal, concurrency, "http"),
                 pasada(despacio, lento, 6, "Shopify"))]
             try:
                 await asyncio.gather(*carriles)
                 # Las que no se reconocieron por su dirección y chocaron con un límite.
-                await pasada({h: w for h, w in pending.items() if out[h].get("error") == "429" and h not in despacio},
-                             lento, 6, "límite 429")
+                if not sin_shopify:
+                    await pasada({h: w for h, w in pending.items() if out[h].get("error") == "429" and h not in despacio},
+                                 lento, 6, "límite 429")
             finally:
                 for c in carriles:
                     c.cancel()
@@ -377,7 +388,7 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
         if k not in hosts or len(web) < len(hosts[k]):  # la URL más corta: la portada mejor que una ficha
             hosts[k] = web
     web_cache = WebCache(_CACHE_DIR / "webs.db", enabled=not args.refresh)
-    webs = await _fase_webs(hosts, web_cache, args.concurrency)
+    webs = await _fase_webs(hosts, web_cache, args.concurrency, sin_shopify=args.sin_shopify)
     llm_cache = JsonCache(_CACHE_DIR / "llm.json", enabled=not args.refresh)
     otro_local = _webs_de_otro_local(kept, webs)
 
@@ -460,6 +471,7 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
             **base,
             "es_tienda": es_tienda, "tecnologia": tecnologia,
             "cif_nif": entry.get("cif_nif", ""), "cif_tipo": entry.get("cif_tipo", ""), "cif_url": entry.get("cif_url", ""),
+            "web_error": entry.get("error", ""),
             "web_analizada": it["web"] if it["web_fuente"] != "maps" else "", "web_fuente": it["web_fuente"],
             "tipo_negocio": c.tipo_negocio, "etiqueta": etiqueta_especial,
             "confianza": round(c.confianza, 2), "evidencias": evid_txt,
