@@ -1,4 +1,4 @@
-# Google Maps Scraper `v0.9.10.17` · Versión Especial ICP Multimarca
+# Google Maps Scraper `v0.9.10.18` · Versión Especial ICP Multimarca
 
 > **Versión Especial ICP Multimarca.** El analizador clasifica cada negocio (multimarca, marca propia, marca propia con franquicias, franquiciado monomarca, no moda, dudoso) antes de puntuar, y solo puntúa los multimarca. Señales: marcas del catálogo de su web, página de tiendas (locales reales por código postal), textos de franquicia o colección propia y sector. Los negocios sin web propia no se analizan: van a la pestaña «Sin web». Con `--llm`, de cada web dudosa se leen más páginas (portada completa, marcas, información, categorías y productos) y pasan por Claude Sonnet 5.6 con `claude -p` y el login del plan Team; sin él quedan en revisión. Si la IA decide que es multimarca, las marcas que cita y que aparecen literalmente en la web también se cuentan para puntuar, como mínimo (columna `marcas_fuente`). Configuración: `config/icp_marcas.json`, `config/scoring_weights.json`, `config/clientes_velfix.json`; el Avatar 4 está en `config/scoring_avatars_franquicias.json`. Plan: `abm-tiendas/plan-analizador-icp.md`.
 
@@ -121,6 +121,8 @@ Procesa el CSV generado por el scraper para detectar qué negocios tienen tienda
 python -m src.analyzer.cli --csv-path out/fichero.csv      # escribe out/fichero_analisis.xlsx
 # Solo una comunidad (se puede repetir), pasando los dudosos por Claude Sonnet:
 python -m src.analyzer.cli --csv-path todas.csv --comunidad "La Rioja" --llm --xlsx-path out/nacional/la_rioja_analisis.xlsx
+# Agrupar por empresa en A (3–15 tiendas sin marketplace detectado) y B (2 tiendas, o vende en marketplace):
+python -m scripts.icp_agrupacion_ab out/nacional/espana_analisis_marcas.xlsx out/nacional/agrupacion_ab.xlsx
 ```
 
 ### Qué hace

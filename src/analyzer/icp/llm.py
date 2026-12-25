@@ -94,8 +94,10 @@ def parse_response(stdout: str) -> Dict[str, Clasificacion]:
     return out
 
 
-async def _claude(prompt: str, schema: dict, instrucciones: str, timeout_s: int = 180) -> str:
-    """Salida JSON de una llamada a `claude -p`; vacía si se agota el tiempo."""
+async def _claude(prompt: str, schema: dict, instrucciones: str, timeout_s: int = 180,
+                  herramientas: str = "") -> str:
+    """Salida JSON de una llamada a `claude -p`; vacía si se agota el tiempo.
+    `herramientas`: las que puede usar (p. ej. «WebSearch»); por defecto, ninguna."""
     _CWD.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY")}
     # Sin herramientas, sin settings de usuario (hooks, plugins, memoria), sin skills, sin MCP
@@ -104,7 +106,8 @@ async def _claude(prompt: str, schema: dict, instrucciones: str, timeout_s: int 
         "claude", "-p", "--model", MODEL, "--output-format", "json",
         "--json-schema", json.dumps(schema),
         "--system-prompt", instrucciones,
-        "--tools", "", "--setting-sources", "project", "--disable-slash-commands",
+        "--tools", herramientas, *(["--allowedTools", herramientas] if herramientas else []),
+        "--setting-sources", "project", "--disable-slash-commands",
         "--strict-mcp-config", "--no-session-persistence",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         cwd=str(_CWD), env=env,
