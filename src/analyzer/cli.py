@@ -5,7 +5,8 @@ Fases:
   A. Visita cada web una vez (una por dominio) y extrae señales, tecnología, email y CIF/NIF.
      Las que fallan se reintentan con navegador.
   B. Clasifica el tipo de negocio con reglas.
-  C. Solo con --llm: los dudosos pasan por Claude Sonnet (claude -p, plan Team), en lotes.
+  C. Solo con --llm: de cada web dudosa se leen más páginas (icp/ampliar.py) y el texto pasa
+     por Claude Sonnet (claude -p, plan Team), en lotes.
   D. Puerta: solo los multimarca se puntúan; el resto queda 'descartado' o 'revision'.
 Las webs y las respuestas del LLM se guardan en cache/icp/: si se interrumpe, al relanzar
 sigue donde estaba. No usa ninguna API de pago (Instagram y DataForSEO, desactivados).
@@ -31,6 +32,7 @@ from src.analyzer.brand_filter import is_excluded, load_brands
 from src.analyzer.email_extract import extract_email_from_html, fictitious_email
 from src.analyzer.fingerprint import detect_platform, is_shared_host, is_social_url
 from src.analyzer.icp import llm
+from src.analyzer.icp.ampliar import texto_ampliado
 from src.analyzer.icp.archivo import Archivo, ArchivoBloqueado
 from src.analyzer.icp.fiscal import VACIO as SIN_CIF, extraer_cif
 from src.analyzer.icp.fetch import USER_AGENT, en_shopify, fetcher_con_freno, make_live_fetcher
@@ -79,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--archivo", action="store_true",
                         help="Leer las webs de Shopify de Common Crawl (copia pública) en vez de visitarlas")
     parser.add_argument("--llm", action="store_true",
-                        help="Pasar los dudosos por Claude Sonnet; sin esto quedan en revisión")
+                        help="Leer más páginas de los dudosos y pasarlos por Claude Sonnet; sin esto quedan en revisión")
     return parser
 
 
@@ -354,6 +356,56 @@ def _webs_de_otro_local(kept: List[dict], webs: Dict[str, dict]) -> Dict[int, st
             if marca(row) in por_marca and not legible(_norm_web(row.get("web", "")))}
 
 
+async def _fase_ampliar(claves: Dict[str, str], webs: Dict[str, dict], cache: WebCache, concurrency: int = 40) -> None:
+    """Lee más páginas de las webs dudosas {clave: url} y guarda el texto en entry["ampliado"].
+    Las de Shopify no se visitan (límite de peticiones) y las que fallan se quedan como estaban."""
+    import aiohttp
+
+    todo = {h: w for h, w in claves.items() if not webs[h].get("ampliado") and not webs[h].get("archivo")}
+    if not todo:
+        return
+    shopify = await en_shopify(todo.values())
+    todo = {h: w for h, w in todo.items() if w not in shopify}
+    LOGGER.info("Lectura ampliada: %d webs dudosas (%d de Shopify no se visitan)", len(todo), len(shopify))
+    cola, hechas, leidas, t0 = iter(todo.items()), 0, 0, time.perf_counter()
+    errores: Dict[str, str] = {}
+    conn = aiohttp.TCPConnector(limit=concurrency * 2, ttl_dns_cache=300)
+    async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT}, connector=conn) as session:
+        base = make_live_fetcher(session, errores=errores)
+
+        async def trabajador() -> None:
+            nonlocal hechas, leidas
+            for host, web in cola:
+                pedidas: List[str] = []
+
+                async def fetch(url: str):
+                    pedidas.append(url)
+                    if any(errores.get(u) == "429" for u in pedidas):  # pide ir más despacio: no se insiste
+                        return url, None
+                    return await base(url)
+
+                try:
+                    texto = await asyncio.wait_for(texto_ampliado(web, fetch, webs[host]["signals"].get("texto", "")), 120)
+                except Exception as exc:  # noqa: BLE001 — una web rara no debe parar el resto
+                    LOGGER.warning("Lectura ampliada: error con %s: %s", web, type(exc).__name__)
+                    texto = ""
+                if texto:
+                    webs[host]["ampliado"] = texto
+                    cache.put(host, webs[host])
+                    leidas += 1
+                hechas += 1
+                if hechas % 100 == 0 or hechas == len(todo):
+                    cache.save()
+                    resto = (time.perf_counter() - t0) / hechas * (len(todo) - hechas)
+                    LOGGER.info("Lectura ampliada: %d/%d · %d leídas · quedan ~%d min",
+                                hechas, len(todo), leidas, round(resto / 60))
+
+        try:
+            await asyncio.gather(*(trabajador() for _ in range(min(concurrency, len(todo)))))
+        finally:
+            cache.save()
+
+
 def _signals_from(entry: Optional[dict]) -> Optional[Signals]:
     if not entry:
         return None
@@ -451,15 +503,21 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
                       "host": host, "entry": entry, "sig": sig, "clas": clas, "cliente": motivo_cliente})
 
     # ── C. LLM para dudosos ──
+    dudosos = [it for it in items if it["clas"].tipo_negocio != "cliente_velfix"
+               and it["clas"].confianza < UMBRAL_LLM
+               and it["sig"] is not None and it["sig"].ok]  # sin datos: queda en revisión
+    # Lo que ya se decidió con la primera lectura vale; del resto se leen más páginas.
+    sin_decidir = [it for it in dudosos if not llm.decide(llm_cache.get(f"web:{it['host']}"))]
+    if args.llm:
+        await _fase_ampliar({it["host"]: it["sig"].final_url or it["web"] for it in sin_decidir}, webs, web_cache, args.concurrency)
+    ampliables = {it["host"] for it in sin_decidir if webs[it["host"]].get("ampliado")}
     casos, by_id = [], {}
-    for it in items:
-        c = it["clas"]
-        if c.tipo_negocio == "cliente_velfix" or c.confianza >= UMBRAL_LLM:
-            continue
-        if it["sig"] is None or not it["sig"].ok:
-            continue  # sin datos: queda en revisión
-        texto, key = it["sig"].texto, f"web:{it['host']}"
-        it["llm_key"] = key
+    for it in dudosos:
+        key = it["llm_key"] = f"web:{it['host']}"
+        texto = it["sig"].texto
+        if it["host"] in ampliables and (args.llm or llm_cache.get(f"web+:{it['host']}")):
+            key = it["llm_key"] = f"web+:{it['host']}"
+            texto = webs[it["host"]]["ampliado"]
         hit = llm_cache.get(key)
         if hit:
             it["llm"] = Clasificacion(**hit)
@@ -483,7 +541,8 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
             LOGGER.warning("LLM sin respuestas: ¿sesión de 'claude' caducada? Ejecuta 'claude auth login'. Los dudosos quedan en revisión.")
     for it in items:
         if "llm_key" in it and "llm" not in it:
-            hit = llm_cache.data.get(it["llm_key"])
+            # Si el lote ampliado falló, vale lo que se dijo con la primera lectura.
+            hit = llm_cache.data.get(it["llm_key"]) or llm_cache.get(f"web:{it['host']}")
             if hit:
                 it["llm"] = Clasificacion(**hit)
         if it.get("llm"):

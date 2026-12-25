@@ -1,6 +1,6 @@
-# Google Maps Scraper `v0.9.10.15` · Versión Especial ICP Multimarca
+# Google Maps Scraper `v0.9.10.16` · Versión Especial ICP Multimarca
 
-> **Versión Especial ICP Multimarca.** El analizador clasifica cada negocio (multimarca, marca propia, marca propia con franquicias, franquiciado monomarca, no moda, dudoso) antes de puntuar, y solo puntúa los multimarca. Señales: marcas del catálogo de su web, página de tiendas (locales reales por código postal), textos de franquicia o colección propia y sector. Los negocios sin web propia no se analizan: van a la pestaña «Sin web». Con `--llm`, los dudosos pasan por Claude Sonnet 5.5 con `claude -p` y el login del plan Team; sin él quedan en revisión. Configuración: `config/icp_marcas.json`, `config/scoring_weights.json`, `config/clientes_velfix.json`; el Avatar 4 está en `config/scoring_avatars_franquicias.json`. Plan: `abm-tiendas/plan-analizador-icp.md`.
+> **Versión Especial ICP Multimarca.** El analizador clasifica cada negocio (multimarca, marca propia, marca propia con franquicias, franquiciado monomarca, no moda, dudoso) antes de puntuar, y solo puntúa los multimarca. Señales: marcas del catálogo de su web, página de tiendas (locales reales por código postal), textos de franquicia o colección propia y sector. Los negocios sin web propia no se analizan: van a la pestaña «Sin web». Con `--llm`, de cada web dudosa se leen más páginas (portada completa, marcas, información, categorías y productos) y pasan por Claude Sonnet 5.6 con `claude -p` y el login del plan Team; sin él quedan en revisión. Configuración: `config/icp_marcas.json`, `config/scoring_weights.json`, `config/clientes_velfix.json`; el Avatar 4 está en `config/scoring_avatars_franquicias.json`. Plan: `abm-tiendas/plan-analizador-icp.md`.
 
 
 Scraper de negocios de Google Maps con interfaz web integrada. Extrae nombre, teléfono, dirección, web, valoración y categoría de los resultados de búsqueda y los exporta a CSV.
@@ -128,7 +128,7 @@ python -m src.analyzer.cli --csv-path todas.csv --comunidad "La Rioja" --llm --x
 1. **Filtra marcas** — excluye las de `config/excluded_brands.json`, como palabra completa y sin distinguir mayúsculas ni tildes («Zara» no excluye «Zaragoza»)
 2. **Aparta los negocios sin web propia** — sin web, o solo con redes sociales, WhatsApp, listas de enlaces o directorios
 3. **Visita cada web una vez** (una por dominio, 40 a la vez) — tecnología, marcas del catálogo, tiendas, email y CIF/NIF. Las de Shopify van aparte y despacio, porque comparten un límite de peticiones por IP (error 429). Las que fallan se reintentan con navegador, salvo si el dominio no existe
-4. **Clasifica con reglas**; los dudosos quedan en revisión o, con `--llm`, pasan por Claude Sonnet
+4. **Clasifica con reglas**; los dudosos quedan en revisión o, con `--llm`, se leen más páginas de su web y pasan por Claude Sonnet
 5. **Calcula el scoring** — puntúa 0–100 los multimarca y los agrupa en tramos P1–P4 (ver más abajo)
 6. **Genera XLSX** con las pestañas `Datos originales`, `Análisis` y `Sin web`
 

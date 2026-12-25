@@ -149,9 +149,14 @@ async def classify_with_llm(casos: List[dict], concurrency: int = 3,
     return out
 
 
+def decide(guardada: Optional[dict]) -> bool:
+    """¿Una respuesta guardada en la caché es una decisión firme?"""
+    return bool(guardada) and guardada["tipo_negocio"] != "dudoso" and guardada["confianza"] >= UMBRAL_ACEPTAR_LLM
+
+
 def merge(reglas: Clasificacion, llm: "Clasificacion | None") -> Clasificacion:
     """El LLM solo sustituye a las reglas si decide algo distinto de dudoso con confianza suficiente."""
-    if llm and llm.tipo_negocio != "dudoso" and llm.confianza >= UMBRAL_ACEPTAR_LLM:
+    if llm and decide(llm.to_dict()):
         return Clasificacion(llm.tipo_negocio, llm.confianza, llm.evidencias + reglas.evidencias[:1], "llm")
     if llm:
         return Clasificacion("dudoso", min(reglas.confianza, llm.confianza),

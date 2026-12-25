@@ -83,6 +83,10 @@ def test_llm_solo_con_su_opcion_y_guarda_cada_lote(monkeypatch, tmp_path):
         llamadas.append(len(casos))
         return {c["id"]: llm.Clasificacion("multimarca", 0.9, ["marcas ajenas"], "llm") for c in casos}
 
+    async def sin_ampliar(*a):
+        pass
+
+    monkeypatch.setattr(cli, "_fase_ampliar", sin_ampliar)
     monkeypatch.setattr(llm, "_run_batch", lote)
     monkeypatch.setattr(cli, "_CACHE_DIR", tmp_path)
     webs = {f"t{i}.test": _entrada(f"https://t{i}.test", sector_real="moda") for i in range(12)}
