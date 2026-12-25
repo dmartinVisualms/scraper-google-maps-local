@@ -81,15 +81,19 @@ def test_llm_solo_con_su_opcion_y_guarda_cada_lote(monkeypatch, tmp_path):
 
     async def lote(casos, timeout_s=180):
         llamadas.append(len(casos))
-        return {c["id"]: llm.Clasificacion("multimarca", 0.9, ["marcas ajenas"], "llm") for c in casos}
+        return {c["id"]: llm.Clasificacion("multimarca", 0.9, ["Vende Xti y Lois"], "llm") for c in casos}
+
+    async def marcas(casos):
+        return {c["id"]: ["Xti", "Lois"] for c in casos}
 
     async def sin_ampliar(*a):
         pass
 
     monkeypatch.setattr(cli, "_fase_ampliar", sin_ampliar)
     monkeypatch.setattr(llm, "_run_batch", lote)
+    monkeypatch.setattr(llm, "_run_marcas", marcas)
     monkeypatch.setattr(cli, "_CACHE_DIR", tmp_path)
-    webs = {f"t{i}.test": _entrada(f"https://t{i}.test", sector_real="moda") for i in range(12)}
+    webs = {f"t{i}.test": _entrada(f"https://t{i}.test", sector_real="moda", texto="Calzado Xti") for i in range(12)}
     rows = [{"nombre": "abcdefghijkl"[i] * 5, "direccion": str(i), "web": f"t{i}.test"} for i in range(12)]
     analisis, _, _ = _analiza(monkeypatch, rows, webs)
     assert not llamadas and {r["prioridad"] for r in analisis} == {"revision"}
@@ -97,7 +101,9 @@ def test_llm_solo_con_su_opcion_y_guarda_cada_lote(monkeypatch, tmp_path):
     args.llm = True
     analisis, _ = asyncio.run(analyze(rows, args))
     assert sorted(llamadas) == [2, 10] and {r["tipo_negocio"] for r in analisis} == {"multimarca"}
-    assert len(cli.JsonCache(tmp_path / "llm.json").data) == 12
+    assert {(r["marcas_detectadas"], r["marcas_fuente"]) for r in analisis} == {("Xti", "IA (mínimo)")}
+    assert not any("no nombra ninguna marca" in r["evidencias"] for r in analisis)
+    assert len(cli.JsonCache(tmp_path / "llm.json").data) == 24  # respuesta y marcas de cada web
 
 
 def test_sin_shopify_deja_esas_webs_pendientes_sin_cachear(monkeypatch, tmp_path):

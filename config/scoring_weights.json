@@ -12,7 +12,7 @@
       ]
     },
     "encaje_multimarca": {
-      "_doc": "Número de marcas de terceros detectadas en el catálogo, más un extra si incluye marcas típicas de multimarca (config/icp_marcas.json). Si la clasificación vino del LLM sin catálogo visible, se usa 'sin_catalogo'.",
+      "_doc": "Número de marcas de terceros detectadas en el catálogo, más un extra si incluye marcas típicas de multimarca (config/icp_marcas.json). Si la clasificación vino del LLM, se suman las marcas que cita y que están en el texto de la web; como son una muestra, nunca puntúan menos que 'sin_catalogo', que es lo que recibe si no hay ninguna.",
       "peso_max": 20,
       "bandas": [
         {"min": 10, "max": 9999, "puntos": 15, "etiqueta": "catálogo amplio (≥10 marcas)"},

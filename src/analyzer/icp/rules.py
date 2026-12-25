@@ -18,6 +18,7 @@ _CONFIG = Path(__file__).resolve().parents[3] / "config" / "icp_marcas.json"
 TIPOS = ("multimarca", "marca_propia", "marca_propia_franquicia",
          "franquiciado_monomarca", "no_moda", "dudoso")
 UMBRAL_LLM = 0.7
+SIN_MARCAS = "la web no nombra ninguna marca"
 
 
 @dataclass
@@ -129,7 +130,7 @@ def classify(sig: Optional[Signals], nombre: str, cfg: dict,
 
     if terceros:
         return Clasificacion("dudoso", 0.5, [_ev(f"solo {len(terceros)} marcas de terceros: {', '.join(terceros)}", sig.marcas_url)])
-    ev = ["la web no nombra ninguna marca"]
+    ev = [SIN_MARCAS]
     if n_tiendas:
         ev.append(_ev(f"{n_tiendas} tiendas", sig.tiendas_url))
     return Clasificacion("dudoso", 0.4, ev)

@@ -7,6 +7,7 @@ Fases:
   B. Clasifica el tipo de negocio con reglas.
   C. Solo con --llm: de cada web dudosa se leen más páginas (icp/ampliar.py) y el texto pasa
      por Claude Sonnet (claude -p, plan Team), en lotes.
+     De los multimarca que decide la IA se cuentan también las marcas que cita y están en la web.
   D. Puerta: solo los multimarca se puntúan; el resto queda 'descartado' o 'revision'.
 Las webs y las respuestas del LLM se guardan en cache/icp/: si se interrumpe, al relanzar
 sigue donde estaba. No usa ninguna API de pago (Instagram y DataForSEO, desactivados).
@@ -31,12 +32,12 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from src.analyzer.brand_filter import is_excluded, load_brands
 from src.analyzer.email_extract import extract_email_from_html, fictitious_email
 from src.analyzer.fingerprint import detect_platform, is_shared_host, is_social_url
-from src.analyzer.icp import llm
+from src.analyzer.icp import llm, marcas_ia
 from src.analyzer.icp.ampliar import texto_ampliado
 from src.analyzer.icp.archivo import Archivo, ArchivoBloqueado
 from src.analyzer.icp.fiscal import VACIO as SIN_CIF, extraer_cif
 from src.analyzer.icp.fetch import USER_AGENT, en_shopify, fetcher_con_freno, make_live_fetcher
-from src.analyzer.icp.rules import UMBRAL_LLM, Clasificacion, classify, load_marcas_config, norm
+from src.analyzer.icp.rules import SIN_MARCAS, UMBRAL_LLM, Clasificacion, classify, load_marcas_config, norm
 from src.analyzer.icp.signals import PROVINCIAS, Signals, extract_signals
 from src.analyzer.icp.web_finder import browser_fetcher
 from src.analyzer.scoring import (
@@ -406,6 +407,38 @@ async def _fase_ampliar(claves: Dict[str, str], webs: Dict[str, dict], cache: We
             cache.save()
 
 
+async def _fase_marcas_ia(items: List[dict], webs: Dict[str, dict], cache: JsonCache, pedir: bool) -> None:
+    """Deja en it["marcas_ia"] las marcas que la IA cita en sus evidencias y que están en el texto que leyó.
+    Solo para los multimarca que decidió la IA; sin `pedir` (--llm) se usa lo que haya en la caché."""
+    def citas(it: dict) -> str:
+        return " | ".join(it["llm"].evidencias)
+
+    decididos = [it for it in items if it["clas"].tipo_negocio == "multimarca" and it["clas"].fuente == "llm"]
+    casos: Dict[str, dict] = {}
+    for it in decididos:
+        it["clave_marcas"] = f"marcas:{it['host']}"
+        hit = cache.get(it["clave_marcas"])
+        if not hit or hit["citas"] != citas(it):  # otra respuesta de la IA: otras marcas
+            casos.setdefault(it["clave_marcas"], {"id": str(len(casos)), "nombre": it["nombre"],
+                                                  "evidencias": it["llm"].evidencias, "citas": citas(it)})
+    if casos and pedir:
+        LOGGER.info("Marcas citadas por la IA: %d webs", len(casos))
+        por_id = {c["id"]: k for k, c in casos.items()}
+
+        def guardar(lote: Dict[str, List[str]]) -> None:
+            for cid, marcas in lote.items():
+                if cid in por_id:
+                    cache.put(por_id[cid], {"citas": casos[por_id[cid]]["citas"], "marcas": marcas})
+            cache.save()
+
+        await llm.extraer_marcas(list(casos.values()), al_terminar_lote=guardar)
+    for it in decididos:
+        hit = cache.data.get(it["clave_marcas"])
+        if hit and hit["citas"] == citas(it):
+            texto = f"{it['sig'].texto} {webs[it['host']].get('ampliado', '')}"
+            it["marcas_ia"] = marcas_ia.en_la_web(hit["marcas"], texto, it["nombre"])
+
+
 def _signals_from(entry: Optional[dict]) -> Optional[Signals]:
     if not entry:
         return None
@@ -547,6 +580,7 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
                 it["llm"] = Clasificacion(**hit)
         if it.get("llm"):
             it["clas"] = llm.merge(it["clas"], it["llm"])
+    await _fase_marcas_ia(items, webs, llm_cache, args.llm)
 
     # ── D. Puerta + scoring ──
     out = []
@@ -560,6 +594,11 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
             metrics["errors"] += 1
 
         marcas = [m for m in (sig.marcas if sig else []) if norm(m) not in norm(nombre)]
+        n_web = len(marcas)
+        marcas = marcas_ia.sumar(marcas, it.get("marcas_ia"))
+        parcial = len(marcas) > n_web
+        if parcial:  # ya no es cierto: las nombra en el texto
+            c.evidencias = [e for e in c.evidencias if e != SIN_MARCAS]
         n_tip = sum(1 for m in marcas if norm(m) in tipicas)
         n_tiendas_web = sig.num_tiendas_web if sig else None
         n_tiendas_total = n_tiendas_web if n_tiendas_web else num_tiendas_for(nombre, brand_counts, municipio)
@@ -575,6 +614,7 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
             "tipo_negocio": c.tipo_negocio, "etiqueta": etiqueta_especial,
             "confianza": round(c.confianza, 2), "evidencias": evid_txt,
             "num_marcas": len(marcas) if sig else "", "marcas_detectadas": ", ".join(marcas[:40]),
+            "marcas_fuente": ("catálogo + IA" if n_web else "IA (mínimo)") if parcial else "catálogo" if marcas else "",
             "num_tiendas_web": n_tiendas_web if n_tiendas_web is not None else "",
             "provincias_tiendas": ", ".join(PROVINCIAS.get(p, p) for p in (sig.provincias if sig else [])),
             "sector_real": sig.sector_real if sig and sig.ok else "",
@@ -609,7 +649,7 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
                 "poblacion": (get_poblacion_municipio(municipio) if municipio else None) or 0,
                 "num_tiendas": n_tiendas, "madurez": madurez,
                 "tecnologia": tecnologia if tecnologia not in ("", "-") else None,
-                "num_marcas": len(marcas) if marcas else None, "n_tipicas": n_tip,
+                "num_marcas": len(marcas) if marcas else None, "n_tipicas": n_tip, "marcas_parcial": parcial,
             }
             score = compute_score(ctx, eci_locations=eci, avatares=avatares, weights=weights)
             prioridad = score["prioridad"]

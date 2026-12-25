@@ -186,10 +186,12 @@ def score_num_tiendas(n: int, weights: Dict) -> Tuple[int, str]:
 
 
 def score_encaje_multimarca(
-    num_marcas: Optional[int], n_tipicas: int, weights: Dict,
+    num_marcas: Optional[int], n_tipicas: int, weights: Dict, parcial: bool = False,
 ) -> Tuple[int, str]:
     """Puntos por amplitud del catálogo de marcas de terceros. num_marcas=None significa
-    que el negocio se clasificó como multimarca sin catálogo visible (p. ej. por Instagram)."""
+    que el negocio se clasificó como multimarca sin catálogo visible (p. ej. por Instagram).
+    `parcial`: el recuento incluye marcas citadas por la IA, que son solo una muestra; nunca
+    puntúa menos que no haber contado ninguna."""
     cfg = weights["criterios"]["encaje_multimarca"]
     if num_marcas is None:
         return int(cfg.get("sin_catalogo", 0)), "multimarca sin catálogo visible"
@@ -197,6 +199,9 @@ def score_encaje_multimarca(
     if n_tipicas:
         pts = min(int(cfg["peso_max"]), pts + int(cfg.get("extra_marcas_tipicas", 0)))
         label += f" + {n_tipicas} marcas típicas de multimarca"
+    if parcial:
+        pts = max(pts, int(cfg.get("sin_catalogo", 0)))
+        label += ", contando las que cita la IA"
     return pts, label
 
 
@@ -328,7 +333,8 @@ def compute_score(
     # Encaje multimarca (solo si la config de la campaña lo define)
     pts_mm = 0
     if "encaje_multimarca" in weights["criterios"]:
-        pts_mm, et_mm = score_encaje_multimarca(ctx.get("num_marcas"), int(ctx.get("n_tipicas") or 0), weights)
+        pts_mm, et_mm = score_encaje_multimarca(ctx.get("num_marcas"), int(ctx.get("n_tipicas") or 0), weights,
+                                                 parcial=bool(ctx.get("marcas_parcial")))
         breakdown["encaje_multimarca"] = {"puntos": pts_mm, "valor": ctx.get("num_marcas"), "etiqueta": et_mm}
         justif_parts.append(f"{et_mm} [{pts_mm}pts]")
 

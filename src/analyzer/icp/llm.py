@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
+from src.analyzer.icp import marcas_ia
 from src.analyzer.icp.rules import TIPOS, Clasificacion
 
 LOGGER = logging.getLogger(__name__)
@@ -93,35 +94,55 @@ def parse_response(stdout: str) -> Dict[str, Clasificacion]:
     return out
 
 
-async def _run_batch(casos: List[dict], timeout_s: int = 180) -> Dict[str, Clasificacion]:
+async def _claude(prompt: str, schema: dict, instrucciones: str, timeout_s: int = 180) -> str:
+    """Salida JSON de una llamada a `claude -p`; vacía si se agota el tiempo."""
     _CWD.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY")}
     # Sin herramientas, sin settings de usuario (hooks, plugins, memoria), sin skills, sin MCP
     # y sin guardar sesión: ~1.200 tokens por llamada en vez de ~50.000.
     proc = await asyncio.create_subprocess_exec(
         "claude", "-p", "--model", MODEL, "--output-format", "json",
-        "--json-schema", json.dumps(SCHEMA),
-        "--system-prompt", INSTRUCCIONES,
+        "--json-schema", json.dumps(schema),
+        "--system-prompt", instrucciones,
         "--tools", "", "--setting-sources", "project", "--disable-slash-commands",
         "--strict-mcp-config", "--no-session-persistence",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         cwd=str(_CWD), env=env,
     )
     try:
-        stdout, _ = await asyncio.wait_for(proc.communicate(build_prompt(casos).encode()), timeout_s)
+        stdout, _ = await asyncio.wait_for(proc.communicate(prompt.encode()), timeout_s)
     except asyncio.TimeoutError:
         proc.kill()
-        LOGGER.warning("Paso LLM: tiempo agotado en un lote de %d negocios", len(casos))
-        return {}
-    return parse_response(stdout.decode(errors="replace"))
+        LOGGER.warning("Paso LLM: tiempo agotado en un lote")
+        return ""
+    return stdout.decode(errors="replace")
+
+
+async def _run_batch(casos: List[dict]) -> Dict[str, Clasificacion]:
+    return parse_response(await _claude(build_prompt(casos), SCHEMA, INSTRUCCIONES))
+
+
+async def _run_marcas(casos: List[dict]) -> Dict[str, List[str]]:
+    return marcas_ia.parse_response(await _claude(marcas_ia.build_prompt(casos), marcas_ia.SCHEMA, marcas_ia.INSTRUCCIONES))
 
 
 async def classify_with_llm(casos: List[dict], concurrency: int = 3,
                             al_terminar_lote: Optional[Callable[[Dict[str, Clasificacion]], None]] = None,
                             ) -> Dict[str, Clasificacion]:
-    """casos: [{id, nombre, municipio, categoria, web, texto}]. Devuelve {id: Clasificacion}.
-    `al_terminar_lote` recibe cada lote en cuanto llega, para guardarlo aunque se interrumpa."""
-    lotes = [casos[i:i + BATCH] for i in range(0, len(casos), BATCH)]
+    """casos: [{id, nombre, municipio, categoria, web, texto}]. Devuelve {id: Clasificacion}."""
+    return await _por_lotes(casos, _run_batch, BATCH, concurrency, al_terminar_lote)
+
+
+async def extraer_marcas(casos: List[dict], concurrency: int = 3,
+                         al_terminar_lote: Optional[Callable[[Dict[str, List[str]]], None]] = None,
+                         ) -> Dict[str, List[str]]:
+    """casos: [{id, nombre, evidencias}]. Devuelve {id: marcas nombradas en las evidencias}."""
+    return await _por_lotes(casos, _run_marcas, marcas_ia.BATCH, concurrency, al_terminar_lote)
+
+
+async def _por_lotes(casos: List[dict], pedir, tam: int, concurrency: int, al_terminar_lote) -> dict:
+    """`al_terminar_lote` recibe cada lote en cuanto llega, para guardarlo aunque se interrumpa."""
+    lotes = [casos[i:i + tam] for i in range(0, len(casos), tam)]
     sem = asyncio.Semaphore(concurrency)
 
     hechos = fallidos = 0
@@ -131,7 +152,7 @@ async def classify_with_llm(casos: List[dict], concurrency: int = 3,
         async with sem:
             if fallidos >= MAX_LOTES_FALLIDOS:
                 return {}
-            res = await _run_batch(lote)
+            res = await pedir(lote)
         hechos += 1
         fallidos = 0 if res else fallidos + 1
         if fallidos == MAX_LOTES_FALLIDOS:
@@ -143,7 +164,7 @@ async def classify_with_llm(casos: List[dict], concurrency: int = 3,
             al_terminar_lote(res)
         return res
 
-    out: Dict[str, Clasificacion] = {}
+    out: dict = {}
     for res in await asyncio.gather(*(run(lote) for lote in lotes)):
         out.update(res)
     return out
