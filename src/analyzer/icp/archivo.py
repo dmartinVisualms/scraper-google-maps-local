@@ -25,6 +25,7 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 from src.analyzer.icp.fetch import MAX_HTML, Fetcher, FetchResult
+from src.analyzer.icp.rules import norm
 
 LOGGER = logging.getLogger(__name__)
 
@@ -35,6 +36,15 @@ MAX_FICHAS = 6       # fichas de producto que se leen para saber las marcas
 INTERVALO = 0.5      # segundos entre peticiones
 _VENDOR_RE = re.compile(r'\\?"vendor\\?"\s*:\s*\\?"((?:[^"\\/]|\\u[0-9a-fA-F]{4}|\\/)+)\\?"')
 _HOME = ("", "/es", "/es-es")
+# «vendor» también sale en el aviso de cookies: la palabra «proveedor» traducida y los servicios de
+# seguimiento. «Mi tienda» y «vendor-unknown» son lo que pone Shopify si el dueño no lo rellena.
+_NO_MARCA = {norm(x) for x in (
+    "Proveedor", "Proveedores", "Provider", "Vendor", "Vendors", "Supplier", "Fournisseur", "Anbieter", "Fornecedor", "Fornitore",
+    "Aanbieder", "Leverancier", "Dostawca", "Udbyder", "Leverandør", "Leverantör", "Προμηθευτής", "Proveïdor", "Provedor",
+    "Mi tienda", "My Store", "Unknown", "vendor-unknown", "Sin marca", "Shopify", "Google", "Facebook", "Meta", "Microsoft",
+    "Klaviyo", "Pandectes", "Pinterest", "TikTok", "CloudFlare", "Teads", "Criteo", "Bing", "Bing Ads", "Amazon", "Hotjar",
+    "HubSpot", "Gorgias", "Klarna", "Pushowl", "GrizzlyAppsSRL", "Boosterapps", "KiwiSizing", "Media.net", "wix", "YouTube",
+    "Snapchat", "Vimeo", "Stripe", "PayPal", "LinkedIn", "Twitter", "Yahoo", "Taboola", "Outbrain", "Awin")}
 
 
 def clave_surt(host: str) -> str:
@@ -47,6 +57,16 @@ def _ruta(url: str) -> str:
     return unquote(urlparse(url).path).rstrip("/").lower()
 
 
+def limpiar_vendors(marcas: List[str]) -> List[str]:
+    """Quita lo que no es una marca y las repetidas con otra grafía («NIKE» y «Nike»)."""
+    out: Dict[str, str] = {}
+    for m in marcas:
+        k = norm(m)
+        if k and k not in _NO_MARCA:
+            out.setdefault(k, m)
+    return list(out.values())
+
+
 def vendors(html: str) -> List[str]:
     out = []
     for v in _VENDOR_RE.findall(html or ""):
@@ -56,7 +76,7 @@ def vendors(html: str) -> List[str]:
             continue
         if 1 < len(v) <= 60 and not re.search(r"[/<>]|\.js$", v):
             out.append(v)
-    return list(dict.fromkeys(out))
+    return limpiar_vendors(out)
 
 
 def cuerpo_warc(datos: bytes) -> str:
@@ -166,7 +186,7 @@ class Archivo:
         elegidas = [lista[int(i * paso)] for i in range(min(MAX_FICHAS, len(lista)))]  # repartidas por el catálogo
         for r in elegidas:
             marcas += vendors(await self._leer(r))
-        return json.dumps({"products": [{"vendor": m} for m in dict.fromkeys(marcas)]})
+        return json.dumps({"products": [{"vendor": m} for m in limpiar_vendors(marcas)]})
 
     async def fetcher(self, web: str) -> Tuple[Fetcher, str]:
         """(fetcher, fecha AAAAMMDD de la copia). Fecha vacía si la web no está archivada."""

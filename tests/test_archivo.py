@@ -85,3 +85,23 @@ def test_503_espera_y_repite_pero_403_se_detiene(tmp_path):
 def test_clave_y_vendors():
     assert clave_surt("www.tienda.com") == "com,tienda)/"
     assert vendors(r'\"vendor\":\"Nike\" "vendor":"Nike"') == ["Nike"]
+
+
+def test_el_aviso_de_cookies_y_las_repetidas_no_son_marcas():
+    html = "".join('{"vendor":"%s"}' % v for v in
+                   ("Proveedor", "Προμηθευτής", "Facebook", "Mi tienda", "vendor-unknown", "NIKE", "Nike", "Proveedor:"))
+    assert vendors(html) == ["NIKE"]
+
+
+@pytest.mark.parametrize("marcas,tipo,segura", [
+    (["Teen", "Básicos", "Downtown", "Tricot", "Boy Chic"], "multimarca", False),  # colecciones propias
+    (["Nike", "Básicos", "Downtown", "Tricot", "Boy Chic"], "multimarca", True),
+    (["Lolitas"], "marca_propia", False),  # Shopify pone el nombre de la tienda si no se rellena
+])
+def test_el_fabricante_de_shopify_sin_apoyo_lo_confirma_la_ia(marcas, tipo, segura):
+    from src.analyzer.icp.rules import UMBRAL_LLM, classify
+    from src.analyzer.icp.signals import Signals
+    sig = Signals(web="https://x.es", ok=True, marcas=marcas, marcas_url="https://x.es/products.json?limit=250",
+                  sector_real="moda")
+    c = classify(sig, "Lolitas", {"multimarca_tipicas": ["nike"]})
+    assert c.tipo_negocio == tipo and (c.confianza >= UMBRAL_LLM) == segura

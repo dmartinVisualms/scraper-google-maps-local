@@ -8,7 +8,7 @@ Uso: python -m scripts.icp_agrupacion_ab out/nacional/espana_analisis_marcas.xls
 Por empresa: lee su web (portada, tiendas, contacto, aviso legal), Sonnet cuenta las tiendas comparándola con
 las fichas de Maps y, si tiene de 2 a 15, Sonnet busca con WebSearch si vende en marketplaces. Lo dudoso se
 repite una vez. Todo se guarda en cache/icp/ab.json: al relanzar sigue donde estaba.
-No se abren las páginas de los marketplaces (bloquean la lectura automática y no se fuerza).
+Las webs de Shopify se leen de Common Crawl (icp/archivo.py). No se abren las páginas de los marketplaces (bloquean la lectura automática y no se fuerza).
 El NIF de las personas físicas nunca sale del equipo ni se escribe en el Excel.
 """
 from __future__ import annotations
@@ -30,6 +30,7 @@ from openpyxl.utils import get_column_letter
 
 from src.analyzer.cli import JsonCache, _celda, _clave_web, _norm_web
 from src.analyzer.icp import llm
+from src.analyzer.icp.archivo import Archivo, ArchivoBloqueado
 from src.analyzer.icp.fetch import USER_AGENT, en_shopify, make_live_fetcher
 from src.analyzer.icp.rules import norm
 from src.analyzer.icp.signals import enlaces, visible_text
@@ -140,7 +141,10 @@ def alrededor_de_direcciones(texto: str, tope: int) -> str:
     return " … ".join(texto[a:b] for a, b in tramos)[:tope]
 
 
-async def leer_web(c: dict, fetch, errores: Dict[str, str], pausa: float = 0.5) -> List[list]:
+async def leer_web(c: dict, fetch, errores: Dict[str, str], pausa: float = 0.5, archivo=None) -> List[list]:
+    """`archivo`: lector de Common Crawl para las webs de Shopify, que no se visitan en directo."""
+    en_directo = fetch
+
     def plano(h: str) -> str:
         return re.sub(r"\s+", " ", html_lib.unescape(visible_text(h))).strip()
 
@@ -148,9 +152,12 @@ async def leer_web(c: dict, fetch, errores: Dict[str, str], pausa: float = 0.5) 
     urls = ["https://" + w for w in c["webs"][:4]]
     shopify = await en_shopify(urls)
     for u in urls:
+        fetch = en_directo
         if u in shopify:
-            paginas.append(["shopify", u, "(no se visita)"])
-            continue
+            fetch, fecha = await archivo.fetcher(u) if archivo else (None, "")
+            if not fecha:
+                paginas.append(["shopify", u, "(no se visita)"])
+                continue
         final, h = await fetch(u)
         if not h:
             paginas.append(["fallo", u, errores.get(u, "")])
@@ -397,6 +404,11 @@ async def procesar(todas: List[dict], cache: JsonCache) -> None:
                                      connector=aiohttp.TCPConnector(limit=60)) as session:
         fetch = make_live_fetcher(session, errores=errores)
         cola = asyncio.Semaphore(6)
+        archivo = None
+        urls = ["https://" + w for c in todas if not (cache.data.get(clave(c)) or {}).get("paginas") for w in c["webs"][:4]]
+        if await en_shopify(urls):
+            archivo = Archivo(session, CACHE.parent / "commoncrawl")
+            await archivo.abrir()
 
         async def lote_entero(lote: List[dict]) -> None:
             async with cola:
@@ -406,7 +418,10 @@ async def procesar(todas: List[dict], cache: JsonCache) -> None:
                         c["paginas"] = e["paginas"]
                         return
                     try:
-                        c["paginas"] = await asyncio.wait_for(leer_web(c, fetch, errores), 150)
+                        # El archivo se lee de una en una, por turnos: necesita más margen.
+                        c["paginas"] = await asyncio.wait_for(leer_web(c, fetch, errores, archivo=archivo), 3600 if archivo else 150)
+                    except ArchivoBloqueado:
+                        raise
                     except Exception as exc:  # noqa: BLE001 — una web rara no debe parar el resto
                         c["paginas"] = [["fallo", c["webs"][0], type(exc).__name__]]
                     guardar(c, paginas=c["paginas"])

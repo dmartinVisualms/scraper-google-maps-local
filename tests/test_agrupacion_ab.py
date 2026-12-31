@@ -57,3 +57,26 @@ def test_marketplaces_con_prueba_floja_o_de_otra_empresa():
 def test_lo_que_no_es_moda_queda_fuera():
     assert grupo(_t(4), _mk(), WEB, "no moda", "Concesionario")[0] == "Fuera"
     assert grupo(_t(4), _mk(), WEB, "no moda", "Tienda de ropa")[0] == "Revisar"
+
+
+def test_shopify_se_lee_del_archivo_y_no_en_directo(monkeypatch):
+    import asyncio
+    import scripts.icp_agrupacion_ab as ab
+
+    async def todas_en_shopify(urls):
+        return set(urls)
+
+    async def directo(url):
+        raise AssertionError("no se debe visitar Shopify")
+
+    class Lector:
+        async def fetcher(self, web):
+            async def leer(url):
+                if url == web:
+                    return url, '<a href="/pages/tiendas">Tiendas</a>'
+                return url, "Calle Mayor 1, 28001 Madrid"
+            return leer, "20261201" if "si.es" in web else ""
+
+    monkeypatch.setattr(ab, "en_shopify", todas_en_shopify)
+    p = asyncio.run(ab.leer_web({"webs": ["si.es", "no.es"]}, directo, {}, 0, Lector()))
+    assert [x[0] for x in p] == ["portada", "tiendas", "shopify"] and "Calle Mayor 1" in p[1][2]

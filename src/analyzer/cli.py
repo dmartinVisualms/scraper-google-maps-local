@@ -439,6 +439,14 @@ async def _fase_marcas_ia(items: List[dict], webs: Dict[str, dict], cache: JsonC
             it["marcas_ia"] = marcas_ia.en_la_web(hit["marcas"], texto, it["nombre"])
 
 
+def _fabricantes(sig: Signals) -> str:
+    """Los fabricantes del catálogo de Shopify, que no salen en el texto de la web, explicados para la IA."""
+    if not sig.marcas or "/products.json" not in sig.marcas_url:
+        return ""
+    return (f"[Campo «fabricante» de una muestra de su catálogo: {', '.join(sig.marcas[:25])}. Lo escribe el dueño: pueden ser marcas "
+            "de terceros, colecciones o categorías propias, o el nombre de la tienda, que Shopify pone por defecto y no prueba nada.]")
+
+
 def _signals_from(entry: Optional[dict]) -> Optional[Signals]:
     if not entry:
         return None
@@ -551,6 +559,10 @@ async def analyze(rows: List[dict], args: argparse.Namespace,
         if it["host"] in ampliables and (args.llm or llm_cache.get(f"web+:{it['host']}")):
             key = it["llm_key"] = f"web+:{it['host']}"
             texto = webs[it["host"]]["ampliado"]
+        fabricantes = _fabricantes(it["sig"])
+        if fabricantes and not llm.decide(llm_cache.get(key)) and (args.llm or llm_cache.get(f"webv:{it['host']}")):
+            key = it["llm_key"] = f"webv:{it['host']}"
+            texto = f"{fabricantes} {texto}"
         hit = llm_cache.get(key)
         if hit:
             it["llm"] = Clasificacion(**hit)

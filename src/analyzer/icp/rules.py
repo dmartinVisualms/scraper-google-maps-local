@@ -108,8 +108,11 @@ def classify(sig: Optional[Signals], nombre: str, cfg: dict,
 
     terceros = [m for m in sig.marcas if not _is_own_name(m, nombre)]
     tip = [m for m in terceros if _in_list(m, tipicas)]
+    # El fabricante de Shopify lo escribe el dueño: puede ser una colección («TEEN») o, si no lo rellena,
+    # el nombre de la tienda. Sin nada más que lo apoye, lo confirma la IA.
+    vendor = "/products.json" in sig.marcas_url
     if len(terceros) >= 5 or len(tip) >= 3:
-        conf = 0.9 if (len(terceros) >= 10 or len(tip) >= 5) else 0.8
+        conf = 0.6 if vendor and not tip else 0.9 if (len(terceros) >= 10 or len(tip) >= 5) else 0.8
         return Clasificacion("multimarca", conf, [
             _ev(f"{len(terceros)} marcas de terceros en el catálogo: {', '.join((tip or terceros)[:8])}", sig.marcas_url),
         ] + ([_ev(f"{n_tiendas} tiendas", sig.tiendas_url)] if n_tiendas else []))
@@ -123,7 +126,8 @@ def classify(sig: Optional[Signals], nombre: str, cfg: dict,
             ev.append(_ev(f"textos de colección propia: {', '.join((sig.propia_fuerte + sig.propia_debil)[:3])}", url))
         if n_tiendas:
             ev.append(_ev(f"{n_tiendas} tiendas propias en {len(sig.provincias)} provincias y ninguna marca de terceros", sig.tiendas_url))
-        return Clasificacion("marca_propia", 0.85 if (solo_propia or sig.propia_fuerte) else 0.75, ev)
+        conf = 0.85 if (solo_propia or sig.propia_fuerte) else 0.75
+        return Clasificacion("marca_propia", 0.6 if solo_propia and vendor and not sig.propia_fuerte and n_tiendas < CADENA_MIN else conf, ev)
 
     if not terceros and n_tiendas_dataset >= CADENA_MIN:
         return _cadena(n_tiendas_dataset, "en el dataset", url)
